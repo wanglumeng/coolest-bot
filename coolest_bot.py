@@ -1218,7 +1218,7 @@ def _tmux_resolve(target: str):
     - 接受 session:window 形式 → 该 window 第一个 pane；
     - 无法解析则返回 (None, panes) 交给调用方给友好提示。"""
     panes = _tmux_targets()
-    toks = (target or "").strip().split()
+    toks = (target or "").replace("\\n", " ").strip().split()
     t = toks[0] if toks else ""
     if not t:
         return None, panes
@@ -1312,6 +1312,9 @@ _TMUX_HELP = (
 def cmd_tmux(args: str = "") -> str:
     """向 tmux 窗口/pane 注入命令（默认关；/config tmux_send on 开启）。
     /tmux | /tmux help | /tmux <目标> <命令> | /tmux cap <目标> [行数]"""
+    # 飞书消息的换行可能以字面 "\n"（反斜杠+n）传入；归一成空格，
+    # 否则 split 切不开，会把命令/换行/@人 全并进目标 → 误报「目标无效」。
+    args = (args or "").replace("\\n", " ")
     parts = args.strip().split(None, 1)
     sub = parts[0] if parts else ""
     if sub in ("help", "帮助", "?", "h"):  # 帮助不受开关限制
