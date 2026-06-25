@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+
+# SPDX-FileCopyrightText: QCraft
+# SPDX-License-Identifier: Proprietary
+# All rights reserved.
+
+# -*- coding: utf-8 -*-
+"""
+mr_monitor.py — 巡检名下 open MR 的风吹草动，经 coolest bot 发飞书私聊。
+
+检测项（与上轮快照 diff）：
+  - 新评论（user_notes_count 增加）→ 列出最新评论作者 + 摘要
+  - pipeline 进入终态（failed / canceled / success）
+  - 合并状态变成冲突 / 不可合并
+  - approve 状态变化（被 approve / 撤销）
+  - draft 状态翻转
+  - MR 被 merged / closed（移除跟踪并通知）
+  - 新出现的 open MR（开始跟踪并通知）
+
+首轮（无状态文件）只建立快照 + 发一条「监控已启动」消息，不为现状刷屏。
+状态文件：BASE_DIR/var/mr_monitor_state.json
+
+用法：
+  - 作为模块：coolest_bot 的 mr_monitor_thread 周期调用 run_once()
+  - 独立运行：python3 mr_monitor.py
+配置全部走 coolest_config（gitlab.* / owner_open_id / modules.mr_monitor）。
+"""
+import json
+import os
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+
+import coolest_config as C
+
+STATE_FILE = str(C.VAR_DIR / "mr_monitor_state.json")
+CONFLICT_STATES = {"conflict", "broken_status"}
+
+
+def _gl():
+    return C.gitlab()
+
+
+def _api_base() -> str:
+    host = _gl().get("host", "https://gitlab-ro.qcraftai.com").rstrip("/")
+    return host if host.endswith("/api/v4") else host + "/api/v4"
+
+
+def _web_mr(iid) -> str:
+    host = _gl().get("host", "https://gitlab-ro.qcraftai.com").rstrip("/")
+    host = host[: -len("/api/v4")] if host.endswith("/api/v4") else host
+    return f"{host}/{_gl().get('project_path', 'root/qcraft')}/-/merge_requests/{iid}"
+
+
+def api(path, params=None):
+    tok = C.gitlab_token()
+    if not tok:
+        raise RuntimeError("GITLAB_TOKEN 未配置")
+    url = f"{_api_base()}/{path}"
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"PRIVATE-TOKEN": tok})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())
+
+
+def get_open_mrs(author_id):
+    return api(
+        "merge_requests",
+        {
+            "author_id": author_id,
+            "state": "opened",
+            "scope": "all",
+            "per_page": 50,
+        },
+    )
+
+
+def mr_detail(pid, iid):
+    return api(f"projects/{pid}/merge_requests/{iid}")
+
+
+def mr_approvals(pid, iid):
+    try:
+        a = api(f"projects/{pid}/merge_requests/{iid}/approvals")
+        return sorted(u["user"]["username"] for u in a.get("approved_by", []))
+    except Exception:
+        return []
+
+
+def latest_user_notes(pid, iid, limit=5):
+    try:
+        notes = api(
+            f"projects/{pid}/merge_requests/{iid}/notes",
+            {"sort": "desc", "order_by": "created_at", "per_page": 20},
+        )
+    except Exception:
+        return []
+    out = []
+    for n in notes:
+        if n.get("system"):
+            continue
+        body = (n.get("body") or "").strip().replace("\n", " ")
+        if len(body) > 80:
+            body = body[:80] + "…"
+        out.append({"author": n.get("author", {}).get("name", "?"), "body": body})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def snapshot(pid, iid):
+    d = mr_detail(pid, iid)
+    hp = d.get("head_pipeline") or {}
+    return {
+        "iid": iid,
+        "state": d.get("state", "opened"),
+        "title": d.get("title", ""),
+        "draft": bool(d.get("draft") or d.get("work_in_progress")),
+        "sha": d.get("sha"),
+        "user_notes_count": d.get("user_notes_count", 0),
+        "detailed_merge_status": d.get("detailed_merge_status"),
+        "has_conflicts": bool(d.get("has_conflicts")),
+        "pipeline_id": hp.get("id"),
+        "pipeline_status": hp.get("status"),
+        "approvals": mr_approvals(pid, iid),
+        "updated_at": d.get("updated_at"),
+    }
+
+
+def diff_mr(pid, prev, cur):
+    lines = []
+    if cur["user_notes_count"] > prev["user_notes_count"]:
+        n_new = cur["user_notes_count"] - prev["user_notes_count"]
+        notes = latest_user_notes(pid, cur["iid"], limit=min(n_new, 3))
+        lines.append(f"  💬 新增 {n_new} 条评论")
+        for nt in notes:
+            lines.append(f"     · **{nt['author']}**: {nt['body']}")
+
+    if (
+        cur["pipeline_id"] != prev["pipeline_id"]
+        or cur["pipeline_status"] != prev["pipeline_status"]
+    ):
+        st = cur["pipeline_status"]
+        if st == "failed":
+            lines.append(f"  ❌ pipeline 失败（{prev.get('pipeline_status')} → {st}）")
+        elif st == "canceled":
+            lines.append("  ⚠️ pipeline 被取消")
+        elif st == "success":
+            lines.append("  ✅ pipeline 通过")
+
+    if cur["has_conflicts"] and not prev["has_conflicts"]:
+        lines.append("  ⚠️ 出现合并冲突")
+    elif (
+        cur["detailed_merge_status"] in CONFLICT_STATES
+        and prev["detailed_merge_status"] not in CONFLICT_STATES
+    ):
+        lines.append(f"  ⚠️ 合并状态: {cur['detailed_merge_status']}")
+
+    if cur["approvals"] != prev["approvals"]:
+        added = set(cur["approvals"]) - set(prev["approvals"])
+        removed = set(prev["approvals"]) - set(cur["approvals"])
+        if added:
+            lines.append(f"  👍 新 approve: {', '.join(sorted(added))}")
+        if removed:
+            lines.append(f"  ↩️ 撤销 approve: {', '.join(sorted(removed))}")
+
+    if cur["draft"] != prev["draft"]:
+        lines.append("  📝 转为 Draft" if cur["draft"] else "  🚀 取消 Draft（ready）")
+    return lines
+
+
+def send_feishu(markdown):
+    uid = C.owner_open_id()
+    if not uid:
+        print("WARN: owner_open_id 未配置，跳过发送", file=sys.stderr)
+        return
+    # --markdown=value 等号形式：避免以 -/--- 开头的内容被 lark-cli 当 flag
+    subprocess.run(
+        [
+            "lark-cli",
+            "im",
+            "+messages-send",
+            "--as",
+            "bot",
+            "--user-id",
+            uid,
+            f"--markdown={markdown}",
+        ],
+        check=False,
+    )
+
+
+def load_state():
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    return None
+
+
+def save_state(state):
+    C.ensure_var()
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, STATE_FILE)
+
+
+def run_once() -> str:
+    """巡检一次。返回简短状态串（供日志）。"""
+    author = _gl().get("author_id", 0)
+    if not author:
+        return "skip: gitlab.author_id 未配置"
+    if not C.gitlab_token():
+        return "skip: 无 GITLAB_TOKEN"
+    pid = _gl().get("project_id", 4)
+    interval_min = int(C.module("mr_monitor").get("interval", 300)) // 60
+
+    open_mrs = get_open_mrs(author)
+    cur_state = {}
+    for m in open_mrs:
+        iid = str(m["iid"])
+        try:
+            s = snapshot(pid, int(iid))
+            if s.get("state") != "opened":
+                # get_open_mrs 偶发返回刚关闭的 MR（API 竞态），直接跳过避免噪音通知
+                print(f"skip !{iid} state={s.get('state')}", file=sys.stderr)
+                continue
+            cur_state[iid] = s
+        except Exception as e:
+            print(f"snapshot !{iid} 失败: {e}", file=sys.stderr)
+
+    prev_state = load_state()
+
+    if prev_state is None:
+        lines = [
+            f"  !{s['iid']} {'[Draft] ' if s['draft'] else ''}{s['title'][:48]}"
+            for s in cur_state.values()
+        ]
+        msg = (
+            f"🛰️ **MR 监控已启动**（每 {interval_min} 分钟巡检一次）\n\n"
+            f"当前跟踪 {len(cur_state)} 个 open MR：\n"
+            + "\n".join(lines)
+            + "\n\n有新评论 / pipeline 失败 / 冲突 / approve 变化 / 合并 时会第一时间通知你。"
+        )
+        send_feishu(msg)
+        save_state(cur_state)
+        return f"首轮快照，跟踪 {len(cur_state)} 个 MR"
+
+    blocks = []
+    for iid, cur in cur_state.items():
+        prev = prev_state.get(iid)
+        if prev is None:
+            blocks.append(f"🆕 **新 MR !{iid}** {cur['title'][:48]}\n  {_web_mr(iid)}")
+            continue
+        lines = diff_mr(pid, prev, cur)
+        if lines:
+            blocks.append(
+                f"🔔 **!{iid}** {cur['title'][:42]}\n"
+                + "\n".join(lines)
+                + f"\n  {_web_mr(iid)}"
+            )
+
+    for iid, prev in prev_state.items():
+        if iid not in cur_state:
+            try:
+                st = mr_detail(pid, int(iid)).get("state")
+            except Exception:
+                st = "unknown"
+            tag = {"merged": "✅ 已合并", "closed": "🚫 已关闭"}.get(st, f"({st})")
+            blocks.append(f"{tag} **!{iid}** {prev['title'][:42]}\n  {_web_mr(iid)}")
+
+    if blocks:
+        send_feishu("📣 **MR 动态**\n\n" + "\n\n".join(blocks))
+        save_state(cur_state)
+        return f"发送 {len(blocks)} 条动态"
+    save_state(cur_state)
+    return "无变化"
+
+
+if __name__ == "__main__":
+    print(run_once())

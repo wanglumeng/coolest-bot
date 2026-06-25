@@ -1,0 +1,54 @@
+{
+  "owner_open_id": "ou_REPLACE_WITH_YOUR_OPEN_ID",
+  "bot_open_id": "",
+  "allowed_senders": [],
+
+  "gitlab": {
+    "author_id": 0,
+    "host": "https://gitlab-ro.qcraftai.com",
+    "project_id": 4,
+    "project_path": "root/qcraft",
+    "token_sh": "~/.store/gitlab_token.sh"
+  },
+
+  "nightly": {
+    "status_tsv": "~/qcraft-nightly-build/logs/status.tsv"
+  },
+
+  "behavior": {
+    "default_model": "sonnet",
+    "timeout": 300,
+    "project_dir": "~",
+    "heartbeat": 0
+  },
+
+  "modules": {
+    "startup_greeting": {
+      "enabled": true,
+      "city": "北京"
+    },
+    "morning_summary": {
+      "enabled": false,
+      "city": "北京",
+      "at": "10:00",
+      "show_mr": true,
+      "show_nightly": false,
+      "show_sync": false,
+      "sync_log": "~/docs/logs/sync_knowledge_index.log"
+    },
+    "tmux_monitor": {
+      "enabled": false,
+      "threshold": 60,
+      "events_dir": "/tmp/coolest-events",
+      "start_dir": "/tmp/coolest-tmux_monitor"
+    },
+    "mr_monitor": {
+      "enabled": false,
+      "interval": 300
+    },
+    "tmux_send": {
+      "enabled": false,
+      "capture_lines": 25
+    }
+  }
+}

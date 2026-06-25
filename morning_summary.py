@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+
+# SPDX-FileCopyrightText: QCraft
+# SPDX-License-Identifier: Proprietary
+# All rights reserved.
+
+# -*- coding: utf-8 -*-
+"""
+morning_summary.py — 结构化早报，直接调 API（不过 Claude），经 coolest bot 发飞书。
+
+内容（按 config.modules.morning_summary 开关）：
+  - 天气 + 一言名言
+  - 我的 open MR 状态（show_mr）
+  - nightly-build 最新（show_nightly）
+  - sync_knowledge_index 最近一行（sync_log 路径存在时）
+
+用法：
+  - 作为模块：coolest_bot 的 morning_thread 到点调用 send_summary()
+  - 独立运行：python3 morning_summary.py
+"""
+import json
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import coolest_config as C
+
+
+def _weather(city: str) -> str:
+    url = f"https://wttr.in/{urllib.parse.quote(city)}?format=%C,+%t,+💧%h,+🌬%w&m"
+    for i in range(3):  # wttr.in 间歇超时/限流，重试几次
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "curl/7.68"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                txt = r.read().decode().strip()
+            if txt and "Unknown" not in txt and "Sorry" not in txt:
+                return txt
+        except Exception:
+            pass
+        if i < 2:
+            time.sleep(1.5)
+    return "（获取失败）"
+
+
+def _quote() -> str:
+    try:
+        req = urllib.request.Request(
+            "https://v1.hitokoto.cn/?c=b&c=i&c=k", headers={"User-Agent": "curl/7.68"}
+        )
+        with urllib.request.urlopen(req, timeout=6) as r:
+            d = json.loads(r.read().decode())
+        who = d.get("from_who") or d.get("from") or ""
+        return d["hitokoto"] + (" ——" + who if who else "")
+    except Exception:
+        return "（名言获取失败）"
+
+
+def _mr_block() -> str:
+    g = C.gitlab()
+    author = g.get("author_id", 0)
+    if not author:
+        return "⚠️ 未配置 gitlab.author_id"
+    tok = C.gitlab_token()
+    if not tok:
+        return "⚠️ GITLAB_TOKEN 未配置"
+    host = g.get("host", "https://gitlab-ro.qcraftai.com").rstrip("/")
+    base = host if host.endswith("/api/v4") else host + "/api/v4"
+    try:
+        url = (
+            f"{base}/merge_requests?author_id={author}"
+            "&state=opened&scope=all&per_page=10"
+        )
+        req = urllib.request.Request(url, headers={"PRIVATE-TOKEN": tok})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            mrs = json.loads(r.read().decode())
+    except Exception as e:
+        return f"⚠️ 获取失败: {e}"
+    if not isinstance(mrs, list):
+        return "⚠️ 获取失败"
+    if not mrs:
+        return "✅ 无 open MR"
+    out = [f"共 {len(mrs)} 条 open MR："]
+    for mr in mrs[:5]:
+        draft = "[Draft] " if mr.get("draft") or mr.get("work_in_progress") else ""
+        out.append(f"  !{mr['iid']} {draft}{mr.get('title','')[:40]}")
+    if len(mrs) > 5:
+        out.append(f"  …（还有 {len(mrs)-5} 条）")
+    return "\n".join(out)
+
+
+def _nightly_block() -> str:
+    tsv = C.expand(C.nightly().get("status_tsv", ""))
+    if not tsv or not Path(tsv).exists():
+        return "⚠️ 无记录"
+    lines = [l for l in Path(tsv).read_text().splitlines() if l.strip()]
+    if not lines:
+        return "⚠️ 无记录"
+    p = lines[-1].split("\t")
+    st = p[1] if len(p) > 1 else "?"
+    head = p[2] if len(p) > 2 else "?"
+    dur = p[3] if len(p) > 3 else "?"
+    note = p[5] if len(p) > 5 else ""
+    if st == "OK":
+        return f"✅ 成功  commit: {head}  耗时: {dur}"
+    return f"❌ 失败  commit: {head}  耗时: {dur}\n   原因: {note}"
+
+
+def build_message() -> str:
+    m = C.module("morning_summary")
+    city = m.get("city", "北京")
+    dow = "周一周二周三周四周五周六周日"[
+        time.localtime().tm_wday * 2 : time.localtime().tm_wday * 2 + 2
+    ]
+    blocks = [
+        f"☀️ **{time.strftime('%Y-%m-%d')} {dow} 早上好！**\n",
+        f"🌤️ {city}天气：{_weather(city)}",
+        f"💬 {_quote()}",
+        "\n---\n",
+    ]
+    # 各段缺数据源则静默跳过，不显示「未配置/无记录」噪音（默认关，按需开）
+    if m.get("show_mr", True) and C.gitlab().get("author_id", 0):
+        blocks.append(f"**📋 我的 MR 状态**\n{_mr_block()}\n")
+    if m.get("show_nightly", False):
+        blocks.append(f"**🔨 nightly-build**\n{_nightly_block()}\n")
+    sync_log = C.expand(m.get("sync_log", ""))
+    if m.get("show_sync", False) and sync_log and Path(sync_log).exists():
+        try:
+            last = [l for l in Path(sync_log).read_text().splitlines() if l.strip()][-1]
+            blocks.append(f"**📚 sync_knowledge_index**\n✅ {last}")
+        except Exception:
+            pass
+    return "\n".join(blocks).rstrip()
+
+
+def send_summary() -> bool:
+    """发送早报，失败重试 3 次（间隔 30s）。返回是否成功。"""
+    uid = C.owner_open_id()
+    if not uid:
+        print("WARN: owner_open_id 未配置，跳过早报", file=sys.stderr)
+        return False
+    msg = build_message()
+    for attempt in (1, 2, 3):
+        try:
+            r = subprocess.run(
+                # --markdown=value 等号形式：早报含 --- 分隔线，空格形式会被当 flag
+                [
+                    "lark-cli",
+                    "im",
+                    "+messages-send",
+                    "--as",
+                    "bot",
+                    "--user-id",
+                    uid,
+                    f"--markdown={msg}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            compact = r.stdout.replace(" ", "")
+            if r.returncode == 0 and ('"ok":true' in compact or '"code":0' in compact):
+                return True
+        except Exception as e:
+            print(f"morning_summary 发送失败(attempt {attempt}): {e}", file=sys.stderr)
+        if attempt < 3:
+            time.sleep(30)
+    print("morning_summary 三次发送均失败", file=sys.stderr)
+    return False
+
+
+if __name__ == "__main__":
+    sys.exit(0 if send_summary() else 1)

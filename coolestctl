@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+# coolestctl — coolest-bot 唯一控制入口（自管理进程，不碰 systemd / crontab）
+#
+# 代码 / 运行态分离（关键）：
+#   - 代码就地在 git 仓库内运行，永不拷贝出仓库（规避“拷代码外泄”监控）
+#   - 运行态在 ~/coolest-bot/（config.json + var/），零代码
+#   - ~/coolest-bot/coolestctl 只是指向仓库脚本的“符号链接”（指针，无代码内容）
+#
+#   install              生成 ~/coolest-bot/{config.json,var}，建 coolestctl 符号链接，不启动
+#   start | stop | restart | status | logs [-f]
+#   update [--pull]      去 ~/qcraft 仓库找更新版本，有则（可选 git pull 后）切到新版重启
+#   uninstall [--purge]  停进程并移除 hook / 自启 / 符号链接；--purge 连 ~/coolest-bot 一起删
+#   enable-tmux-monitor | disable-tmux-monitor       注册 / 移除 tmux 任务监控 hook
+#   enable-autostart | disable-autostart   开机自启（@reboot crontab 一行）
+#   version              打印当前运行源的版本号
+#
+# 运行态路径可用环境变量 COOLEST_HOME 覆盖（默认 ~/coolest-bot）。
+set -euo pipefail
+
+# 解析自身真实路径（经符号链接调用时也能定位到仓库内代码）
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+SRC_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+DATA_DIR="${COOLEST_HOME:-$HOME/coolest-bot}"
+CANON_SRC="$HOME/qcraft/experimental/users/lumeng/coolest-bot"   # 合入后的规范代码源
+PYTHON="${PYTHON:-python3}"
+# node 目录：运行时探测，避免硬编码用户名/版本号（$NVM_BIN → which node → fallback）
+NODE_BIN="${NVM_BIN:-}"
+[[ -z "$NODE_BIN" ]] && command -v node >/dev/null 2>&1 && NODE_BIN="$(dirname "$(command -v node)")"
+[[ -z "$NODE_BIN" && -d /home/qcraft/.nvm/versions/node/v20.20.2/bin ]] && NODE_BIN=/home/qcraft/.nvm/versions/node/v20.20.2/bin
+[[ -n "$NODE_BIN" && -d "$NODE_BIN" ]] && export PATH="$NODE_BIN:$PATH"
+
+VAR_DIR="$DATA_DIR/var"
+PID_FILE="$VAR_DIR/coolest_bot.pid"
+LOG_FILE="$VAR_DIR/coolest_bot.log"
+SRC_PTR="$VAR_DIR/source"           # 记录当前运行用的代码源目录
+SETTINGS="$HOME/.claude/settings.json"
+AUTOSTART_TAG="# coolest-bot autostart"
+
+c_red() { printf '\033[31m%s\033[0m\n' "$*"; }
+c_grn() { printf '\033[32m%s\033[0m\n' "$*"; }
+c_ylw() { printf '\033[33m%s\033[0m\n' "$*"; }
+die()   { c_red "✗ $*"; exit 1; }
+
+read_version() { cat "$1/VERSION" 2>/dev/null | tr -d '[:space:]' || true; }
+# a > b ?
+ver_gt() { [[ "$1" != "$2" && "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" == "$1" ]]; }
+
+current_source() { [[ -f "$SRC_PTR" ]] && cat "$SRC_PTR" || echo "$SRC_DIR"; }
+set_source() {
+  mkdir -p "$VAR_DIR"
+  echo "$1" > "$SRC_PTR"
+  ln -sfn "$1/coolestctl" "$DATA_DIR/coolestctl"   # 符号链接（指针，无拷贝）
+}
+
+is_running() {
+  [[ -f "$PID_FILE" ]] || return 1
+  local pid; pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+}
+
+ensure_config() {
+  mkdir -p "$VAR_DIR"
+  if [[ ! -f "$DATA_DIR/config.json" ]]; then
+    cp "$(current_source)/config.example.json" "$DATA_DIR/config.json"
+    c_ylw "→ 已生成 $DATA_DIR/config.json，请填好 owner_open_id 等再 start"
+    return 1
+  fi
+  return 0
+}
+
+notify_owner() {
+  local owner; owner="$("$PYTHON" "$(current_source)/coolest_config.py" get owner_open_id 2>/dev/null || true)"
+  [[ -n "$owner" && "$owner" != ou_REPLACE* ]] || return 0
+  COOLEST_HOME="$DATA_DIR" lark-cli im +messages-send --as bot \
+    --user-id "$owner" --markdown "$1" >/dev/null 2>&1 || true
+}
+
+cmd_install() {
+  c_grn "▶ 安装 coolest（代码就地在仓库运行，运行态 → $DATA_DIR）"
+  mkdir -p "$VAR_DIR"
+  set_source "$SRC_DIR"
+  ensure_config || true
+  cat <<EOF
+
+代码源：$SRC_DIR  （不拷贝，就地运行）
+运行态：$DATA_DIR （config + var；符号链接 coolestctl → 仓库）
+
+下一步：
+  1) 编辑 $DATA_DIR/config.json（至少填 owner_open_id）
+  2) 确认 lark-cli 已用 bot 身份登录：lark-cli auth status
+  3) 启动：$DATA_DIR/coolestctl start
+  （可选）开机自启：$DATA_DIR/coolestctl enable-autostart
+  （可选）tmux 任务监控：$DATA_DIR/coolestctl enable-tmux-monitor
+EOF
+}
+
+cmd_start() {
+  is_running && { c_ylw "已在运行（pid $(cat "$PID_FILE")）"; return 0; }
+  ensure_config || die "请先填好 config.json 再 start"
+  [[ -f "$SRC_PTR" ]] || set_source "$SRC_DIR"
+  local src; src="$(current_source)"
+  mkdir -p "$VAR_DIR"
+  COOLEST_HOME="$DATA_DIR" setsid "$PYTHON" "$src/coolest_bot.py" >>"$LOG_FILE" 2>&1 < /dev/null &
+  echo $! > "$PID_FILE"
+  sleep 1
+  if is_running; then c_grn "✓ 已启动 v$(read_version "$src")（pid $(cat "$PID_FILE")）  日志：$LOG_FILE"
+  else c_red "✗ 启动失败，看日志："; tail -n 20 "$LOG_FILE" 2>/dev/null; exit 1; fi
+}
+
+cmd_stop() {
+  if ! is_running; then c_ylw "未在运行"; rm -f "$PID_FILE"; return 0; fi
+  local pid; pid="$(cat "$PID_FILE")"
+  kill "$pid" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6; do is_running || break; sleep 0.5; done
+  is_running && kill -9 "$pid" 2>/dev/null || true
+  rm -f "$PID_FILE"
+  c_grn "✓ 已停止"
+}
+
+cmd_status() {
+  if is_running; then
+    c_grn "● running v$(read_version "$(current_source)") (pid $(cat "$PID_FILE"))"
+    c_grn "  code: $(current_source)"
+    c_grn "  data: $DATA_DIR"
+  else
+    c_ylw "○ stopped"
+  fi
+}
+
+cmd_logs() {
+  [[ -f "$LOG_FILE" ]] || die "无日志：$LOG_FILE"
+  if [[ "${1:-}" == "-f" ]]; then tail -f "$LOG_FILE"; else tail -n 60 "$LOG_FILE"; fi
+}
+
+cmd_update() {
+  local pull=0 from_bot=0 a
+  for a in "$@"; do
+    [[ "$a" == "--pull" ]] && pull=1
+    [[ "$a" == "--from-bot" ]] && from_bot=1
+  done
+  [[ $from_bot -eq 1 ]] && sleep 3   # 让 bot 的「正在更新…」回复先发出
+
+  local cur_src new_src repo cur_ver new_ver
+  cur_src="$(current_source)"
+  new_src="$cur_src"
+  [[ -f "$CANON_SRC/VERSION" ]] && new_src="$CANON_SRC"   # 优先 ~/qcraft 规范源
+
+  if [[ $pull -eq 1 ]]; then
+    repo="$(git -C "$new_src" rev-parse --show-toplevel 2>/dev/null || true)"
+    if [[ -n "$repo" ]]; then
+      c_grn "▶ git pull $repo"
+      git -C "$repo" pull --ff-only >/dev/null 2>&1 || c_ylw "  （git pull 跳过/失败，用本地现有版本比对）"
+    fi
+  fi
+
+  cur_ver="$(read_version "$cur_src")"; cur_ver="${cur_ver:-0.0.0}"
+  new_ver="$(read_version "$new_src")"; new_ver="${new_ver:-0.0.0}"
+
+  if [[ "$new_src" != "$cur_src" ]] || ver_gt "$new_ver" "$cur_ver"; then
+    set_source "$new_src"
+    c_grn "↑ 更新 v$cur_ver → v$new_ver（源：$new_src）"
+    if is_running; then cmd_stop; cmd_start; else cmd_start; fi
+    [[ $from_bot -eq 1 ]] && notify_owner "✅ coolest 已更新 **v$cur_ver → v$new_ver** 并重启。"
+  else
+    c_grn "✓ 已是最新 v$cur_ver"
+    [[ $from_bot -eq 1 ]] && notify_owner "✓ coolest 已是最新 **v$cur_ver**，未改动。"
+  fi
+}
+
+# ── tmux 任务监控 hook（改 ~/.claude/settings.json）──────────
+tmux_monitor_hook() {
+  local src; src="$(current_source)"
+  # 从 config 取 tmux_monitor 的目录与阈值，注入到 hook 命令（hook 读这些 env，非 COOLEST_HOME）
+  local sd ed th
+  sd="$(COOLEST_HOME="$DATA_DIR" "$PYTHON" "$src/coolest_config.py" get modules.tmux_monitor.start_dir 2>/dev/null)"; sd="${sd:-/tmp/coolest-tmux_monitor}"
+  ed="$(COOLEST_HOME="$DATA_DIR" "$PYTHON" "$src/coolest_config.py" get modules.tmux_monitor.events_dir 2>/dev/null)"; ed="${ed:-/tmp/coolest-events}"
+  th="$(COOLEST_HOME="$DATA_DIR" "$PYTHON" "$src/coolest_config.py" get modules.tmux_monitor.threshold 2>/dev/null)"; th="${th:-60}"
+  "$PYTHON" - "$1" "$src" "$SETTINGS" "$sd" "$ed" "$th" <<'PY'
+import json, os, sys
+action, src_dir, settings_path, start_dir, events_dir, threshold = sys.argv[1:7]
+ts = os.path.join(src_dir, "hooks", "task_start.py")
+td = os.path.join(src_dir, "hooks", "task_done.py")
+# 注入 hook 实际读取的 env：起始/事件目录 + 阈值
+_env = f"COOLEST_TMUXMON_DIR={start_dir} COOLEST_EVENTS_DIR={events_dir} COOLEST_TMUXMON_THRESHOLD={threshold}"
+cmd_start = f"{_env} python3 {ts}"
+cmd_done  = f"{_env} python3 {td}"
+os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+data = {}
+if os.path.exists(settings_path):
+    try:
+        with open(settings_path) as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+hooks = data.setdefault("hooks", {})
+def entries(e): return hooks.setdefault(e, [])
+def has(e, c):
+    return any(h.get("command") == c for g in entries(e) for h in g.get("hooks", []))
+def add(e, c):
+    if not has(e, c): entries(e).append({"hooks": [{"type": "command", "command": c}]})
+def remove(e, needle):
+    kept = []
+    for g in entries(e):
+        g["hooks"] = [h for h in g.get("hooks", []) if needle not in h.get("command", "")]
+        if g["hooks"]: kept.append(g)
+    hooks[e] = kept
+if action == "enable":
+    add("UserPromptSubmit", cmd_start); add("Stop", cmd_done); print("registered")
+else:
+    # 按本源的完整 hook 路径精确匹配，避免误删别的安装/旧版指向其它目录的同名 hook
+    remove("UserPromptSubmit", ts)
+    remove("Stop", td)
+    print("removed")
+with open(settings_path, "w") as f:
+    json.dump(data, f, ensure_ascii=False, indent=2)
+PY
+}
+
+cmd_enable_tmux_monitor() {
+  tmux_monitor_hook enable >/dev/null
+  c_grn "✓ 已注册 tmux 任务监控 hook → $SETTINGS"
+  c_ylw "  把 config.json 的 modules.tmux_monitor.enabled 设 true，再 restart"
+}
+cmd_disable_tmux_monitor() { tmux_monitor_hook disable >/dev/null; c_grn "✓ 已移除 tmux 任务监控 hook"; }
+
+cmd_enable_autostart() {
+  local line="@reboot $DATA_DIR/coolestctl start $AUTOSTART_TAG"
+  ( crontab -l 2>/dev/null | grep -v "$AUTOSTART_TAG"; echo "$line" ) | crontab -
+  c_grn "✓ 已设开机自启（@reboot）"
+}
+cmd_disable_autostart() {
+  crontab -l 2>/dev/null | grep -v "$AUTOSTART_TAG" | crontab - || true
+  c_grn "✓ 已取消开机自启"
+}
+
+cmd_uninstall() {
+  cmd_stop || true
+  cmd_disable_autostart || true
+  tmux_monitor_hook disable >/dev/null 2>&1 || true
+  rm -f "$DATA_DIR/coolestctl"
+  c_grn "✓ 已停进程、移除 hook / 自启 / 符号链接"
+  if [[ "${1:-}" == "--purge" ]]; then
+    rm -rf "$DATA_DIR"
+    c_grn "✓ 已删除 $DATA_DIR（含 config 与记忆）"
+  else
+    c_ylw "保留 $DATA_DIR（config / 记忆 / var）。彻底删除：coolestctl uninstall --purge"
+  fi
+}
+
+usage() { sed -n '2,30p' "$SELF" | sed 's/^# \{0,1\}//'; }
+
+case "${1:-}" in
+  install)            cmd_install ;;
+  start)              cmd_start ;;
+  stop)               cmd_stop ;;
+  restart)            cmd_stop; cmd_start ;;
+  status)             cmd_status ;;
+  logs)               cmd_logs "${2:-}" ;;
+  update)             shift; cmd_update "$@" ;;
+  uninstall)          cmd_uninstall "${2:-}" ;;
+  enable-tmux-monitor)     cmd_enable_tmux_monitor ;;
+  disable-tmux-monitor)    cmd_disable_tmux_monitor ;;
+  enable-autostart)   cmd_enable_autostart ;;
+  disable-autostart)  cmd_disable_autostart ;;
+  version)            read_version "$(current_source)" ;;
+  ""|help|-h|--help)  usage ;;
+  *)                  die "未知命令：$1（看 coolestctl help）" ;;
+esac

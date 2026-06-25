@@ -1,0 +1,8 @@
+# 运行态 / 用户配置（部署到 ~/coolest-bot 后生成，不进仓库）
+var/
+config.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
