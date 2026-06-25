@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
 
-# SPDX-FileCopyrightText: QCraft
-# SPDX-License-Identifier: Proprietary
-# All rights reserved.
-
 # -*- coding: utf-8 -*-
 """
 morning_summary.py — 结构化早报，直接调 API（不过 Claude），经 coolest bot 发飞书。
@@ -66,7 +62,7 @@ def _mr_block() -> str:
     tok = C.gitlab_token()
     if not tok:
         return "⚠️ GITLAB_TOKEN 未配置"
-    host = g.get("host", "https://gitlab-ro.qcraftai.com").rstrip("/")
+    host = g.get("host", "").rstrip("/")
     base = host if host.endswith("/api/v4") else host + "/api/v4"
     try:
         url = (

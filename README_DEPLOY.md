@@ -14,8 +14,8 @@
 ## 1. TL;DR
 
 ```bash
-# 代码源（合入后）：~/qcraft/experimental/users/lumeng/coolest-bot
-REPO=~/qcraft/experimental/users/lumeng/coolest-bot
+# 代码源：你 clone / checkout 本仓库的路径（就地运行，不拷贝）
+REPO=/path/to/coolest-bot      # ← 改成你的实际路径
 
 # 安装（不拷代码：只生成 ~/coolest-bot/{config.json,var} + 符号链接 coolestctl）
 $REPO/coolestctl install
@@ -26,7 +26,7 @@ $EDITOR ~/coolest-bot/config.json
 ~/coolest-bot/coolestctl status        # ● running vX.Y.Z
 ~/coolest-bot/coolestctl logs -f
 
-# 更新：去 ~/qcraft 仓库找更新版本，有就 git pull + 切新版重启（无文件拷贝）
+# 更新：在当前仓库（或 COOLEST_CANON_SRC 指定的规范源）git pull + 切新版重启（无文件拷贝）
 ~/coolest-bot/coolestctl update --pull
 # 或在飞书里发 /update 让 bot 自更新
 
@@ -70,9 +70,9 @@ $EDITOR ~/coolest-bot/config.json
 | `bot_open_id` | bot 自身 open_id，群聊 @ 判断；留空则启动探测 | `""` | 否 |
 | `allowed_senders` | 允许触发 bot 的 open_id 白名单；owner 始终允许，非白名单一律忽略 | `[]` | 否 |
 | `gitlab.author_id` | `/mrs`、MR 监控、早报 查谁的 MR；`0` = 关闭 | `0` | 否 |
-| `gitlab.host` / `project_id` / `project_path` | GitLab 基地址 / API / web 链接 | ro 域名 / `4` / `root/qcraft` | 否 |
-| `gitlab.token_sh` | 读 `GITLAB_TOKEN` 的脚本 | `~/.store/gitlab_token.sh` | 否 |
-| `nightly.status_tsv` | `/build`、早报 读的 nightly 日志 | `~/qcraft-nightly-build/logs/status.tsv` | 否 |
+| `gitlab.host` / `project_id` / `project_path` | 你的 GitLab 基地址 / 项目数字 ID / `group/project`（拼 web 链接）；启用 GitLab 功能前必填 | 空 / `0` / 空 | 用到才填 |
+| `gitlab.token_sh` | 一个 `export GITLAB_TOKEN=...` 的脚本路径 | `~/.store/gitlab_token.sh` | 否 |
+| `nightly.status_tsv` | 可选外部集成：`/build`、早报 读的 TSV 状态日志；留空则不显示该段 | 空 | 否 |
 | `behavior.default_model` / `timeout` / `project_dir` | 默认模型 / 超时秒 / claude 工作目录 | `sonnet` / `300` / `~` | 否 |
 | `behavior.heartbeat` | 长任务进度提醒间隔（秒），`0`=关闭（默认）；`/heartbeat` 可临时开 | `0` | 否 |
 
@@ -104,7 +104,7 @@ $EDITOR ~/coolest-bot/config.json
 - 对话：普通消息默认保留上下文；`!! <消息>` 不带上下文；`!t<秒>`/`!toff` 临时改超时
 - `/stop` 立即停止正在执行的任务（即使没超时/没完成）并清空排队
 - `/new` 重置会话；`/timeout`、`/heartbeat`（关/调进度提醒）、`/model`；`/remember`、`/forget`、`/memory`
-- `/version` 看版本；`/update` 去 ~/qcraft 找更新版本，有就更新重启
+- `/version` 看版本；`/update` 在当前仓库（或 `COOLEST_CANON_SRC`）找更新版本，有就更新重启
 - `/build`、`/mrs`、`/weather`、`/cd`、`/tasks`、`/help`
 - `/tmux`（需 `/config tmux_send on`）：`/tmux` 列窗口 · `/tmux <目标> <命令>` 发命令并回显 · `/tmux cap <目标> [n]` 只看屏幕
 
@@ -113,7 +113,7 @@ $EDITOR ~/coolest-bot/config.json
 ## 7. 版本与更新（任务 3 / 4）
 
 - 版本号在 `VERSION`（随代码进仓库）。`coolestctl version` / 飞书 `/version` 查看。
-- `coolestctl update [--pull]`：以 `~/qcraft/experimental/users/lumeng/coolest-bot` 为规范源，
+- `coolestctl update [--pull]`：以当前仓库（或 `COOLEST_CANON_SRC` 指定的规范源）为更新源，
   （`--pull` 时先 `git pull --ff-only`）比对 `VERSION`；**更高版本才**切到新源重启，否则不动。
 - 飞书 `/update`：bot 后台拉起 `coolestctl update --pull --from-bot`（detached，扛重启），
   更新完成 / 已最新都会回一条飞书消息。
@@ -127,8 +127,8 @@ $EDITOR ~/coolest-bot/config.json
 ~/coolest-bot/coolestctl status          # 期望：● running vX.Y.Z (pid ...)
 python3 -c "import json;print(json.load(open('$HOME/coolest-bot/config.json'))['owner_open_id'].startswith('ou_'))"  # True
 grep -q "coolest_bot start" ~/coolest-bot/var/coolest_bot.log && echo OK
-# 语法自检（在代码源跑）
-REPO=~/qcraft/experimental/users/lumeng/coolest-bot
+# 语法自检（在代码源跑；REPO=你的 checkout 路径）
+REPO=/path/to/coolest-bot
 python3 -m py_compile $REPO/coolest_bot.py $REPO/coolest_config.py $REPO/mr_monitor.py $REPO/morning_summary.py && echo "compile OK"
 ```
 飞书给 bot 私聊发 `/help`，应秒回指令列表。
@@ -144,14 +144,14 @@ python3 -m py_compile $REPO/coolest_bot.py $REPO/coolest_config.py $REPO/mr_moni
 | 主动推送无目标 | 日志含 `owner_open_id 未配置` | 填 `config.json` 后 restart |
 | 群聊 @ 不响应 | 日志含 `bot_open_id ...探测失败` | config 手填 `bot_open_id`（私聊不受影响） |
 | `/mrs` 报未配置 | — | 填 `gitlab.author_id` |
-| `/update` 说已最新但确有新代码 | — | 先在 `~/qcraft` `git pull`，并确认 `VERSION` 已提升 |
+| `/update` 说已最新但确有新代码 | — | 先在代码源仓库 `git pull`，并确认 `VERSION` 已提升 |
 
 ---
 
 ## 10. 目录结构
 
 ```
-~/qcraft/experimental/users/lumeng/coolest-bot/   ← 代码源（git 仓库，就地运行，不拷贝）
+<your-checkout>/coolest-bot/   ← 代码源（git 仓库，就地运行，不拷贝）
 ├── VERSION                    版本号
 ├── coolest_bot.py             主程序
 ├── coolest_config.py          统一 config loader（兼 shell getter / version）

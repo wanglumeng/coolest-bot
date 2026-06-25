@@ -5,14 +5,14 @@
 
   "gitlab": {
     "author_id": 0,
-    "host": "https://gitlab-ro.qcraftai.com",
-    "project_id": 4,
-    "project_path": "root/qcraft",
+    "host": "REPLACE_WITH_YOUR_GITLAB_HOST",
+    "project_id": 0,
+    "project_path": "REPLACE_WITH_YOUR_GROUP/PROJECT",
     "token_sh": "~/.store/gitlab_token.sh"
   },
 
   "nightly": {
-    "status_tsv": "~/qcraft-nightly-build/logs/status.tsv"
+    "status_tsv": ""
   },
 
   "behavior": {

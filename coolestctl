@@ -8,7 +8,7 @@
 #
 #   install              生成 ~/coolest-bot/{config.json,var}，建 coolestctl 符号链接，不启动
 #   start | stop | restart | status | logs [-f]
-#   update [--pull]      去 ~/qcraft 仓库找更新版本，有则（可选 git pull 后）切到新版重启
+#   update [--pull]      去规范代码源/当前仓库找更新版本，有则（可选 git pull 后）切到新版重启
 #   uninstall [--purge]  停进程并移除 hook / 自启 / 符号链接；--purge 连 ~/coolest-bot 一起删
 #   enable-tmux-monitor | disable-tmux-monitor       注册 / 移除 tmux 任务监控 hook
 #   enable-autostart | disable-autostart   开机自启（@reboot crontab 一行）
@@ -21,12 +21,14 @@ set -euo pipefail
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 SRC_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 DATA_DIR="${COOLEST_HOME:-$HOME/coolest-bot}"
-CANON_SRC="$HOME/qcraft/experimental/users/lumeng/coolest-bot"   # 合入后的规范代码源
+# 规范代码源（可选）：update 时优先切到这里。默认空 = 就地在当前仓库 git pull 更新。
+# 若你把代码合入到另一处（如某个团队仓库的固定路径），用 COOLEST_CANON_SRC 指过去，
+# 或直接把下面的默认值改成你的绝对路径。
+CANON_SRC="${COOLEST_CANON_SRC:-}"
 PYTHON="${PYTHON:-python3}"
-# node 目录：运行时探测，避免硬编码用户名/版本号（$NVM_BIN → which node → fallback）
+# node 目录：运行时探测，避免硬编码用户名/版本号（$NVM_BIN → which node）
 NODE_BIN="${NVM_BIN:-}"
 [[ -z "$NODE_BIN" ]] && command -v node >/dev/null 2>&1 && NODE_BIN="$(dirname "$(command -v node)")"
-[[ -z "$NODE_BIN" && -d /home/qcraft/.nvm/versions/node/v20.20.2/bin ]] && NODE_BIN=/home/qcraft/.nvm/versions/node/v20.20.2/bin
 [[ -n "$NODE_BIN" && -d "$NODE_BIN" ]] && export PATH="$NODE_BIN:$PATH"
 
 VAR_DIR="$DATA_DIR/var"
@@ -143,7 +145,7 @@ cmd_update() {
   local cur_src new_src repo cur_ver new_ver
   cur_src="$(current_source)"
   new_src="$cur_src"
-  [[ -f "$CANON_SRC/VERSION" ]] && new_src="$CANON_SRC"   # 优先 ~/qcraft 规范源
+  [[ -n "$CANON_SRC" && -f "$CANON_SRC/VERSION" ]] && new_src="$CANON_SRC"   # 配了规范源则优先
 
   if [[ $pull -eq 1 ]]; then
     repo="$(git -C "$new_src" rev-parse --show-toplevel 2>/dev/null || true)"

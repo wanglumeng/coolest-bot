@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
 
-# SPDX-FileCopyrightText: QCraft
-# SPDX-License-Identifier: Proprietary
-# All rights reserved.
-
 """coolest_config.py — coolest-bot 统一配置加载（所有组件共读这一份）。
 
 设计目标 —— 三层配置 + 集中一处：
@@ -68,13 +64,15 @@ DEFAULTS = {
     "allowed_senders": [],
     "gitlab": {
         "author_id": 0,  # /mrs、mr_monitor、早报 查谁的 MR；0 = 关闭相关功能
-        "host": "https://gitlab-ro.qcraftai.com",
-        "project_id": 4,
-        "project_path": "root/qcraft",
-        "token_sh": "~/.store/gitlab_token.sh",
+        # 启用 GitLab 相关功能（/mrs、mr_monitor、早报 MR 段）前，按你的实例填这三项：
+        "host": "",  # 例 https://gitlab.example.com（含或不含 /api/v4 均可）
+        "project_id": 0,  # 你的项目数字 ID
+        "project_path": "",  # 例 group/project，用于拼 MR 网页链接
+        "token_sh": "~/.store/gitlab_token.sh",  # 一个 export GITLAB_TOKEN=... 的脚本
     },
     "nightly": {
-        "status_tsv": "~/qcraft-nightly-build/logs/status.tsv",  # /build、早报；不存在则显示无记录
+        # 可选外部集成（非本工具自带）：一个 TSV 状态日志路径；留空则 /build、早报不显示该段
+        "status_tsv": "",
     },
     "behavior": {
         "default_model": "sonnet",  # opus|sonnet|haiku|fable 或完整 model id
@@ -96,7 +94,7 @@ DEFAULTS = {
             # 默认关：没有这些数据源的用户不会看到「无记录」噪音。
             "show_nightly": False,
             "show_sync": False,
-            "sync_log": "~/docs/logs/sync_knowledge_index.log",
+            "sync_log": "",  # 可选外部集成日志路径；留空则早报不显示该段
         },
         "tmux_monitor": {  # tmux 里的 claude 任务跑完（>阈值）推送
             "enabled": False,  # 需挂 claude hook，见 README；默认关、零侵入

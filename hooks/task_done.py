@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
 
-# SPDX-FileCopyrightText: QCraft
-# SPDX-License-Identifier: Proprietary
-# All rights reserved.
-
 """Stop hook — claude 一轮结束时，计算自匹配的 UserPromptSubmit 以来的耗时。
 若任务跑了 >= 阈值秒且在 tmux pane 内，丢一个完成事件给 coolest 的 watcher 推飞书。
 

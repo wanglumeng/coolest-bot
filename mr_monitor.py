@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
 
-# SPDX-FileCopyrightText: QCraft
-# SPDX-License-Identifier: Proprietary
-# All rights reserved.
-
 # -*- coding: utf-8 -*-
 """
 mr_monitor.py — 巡检名下 open MR 的风吹草动，经 coolest bot 发飞书私聊。
@@ -43,14 +39,14 @@ def _gl():
 
 
 def _api_base() -> str:
-    host = _gl().get("host", "https://gitlab-ro.qcraftai.com").rstrip("/")
+    host = _gl().get("host", "").rstrip("/")
     return host if host.endswith("/api/v4") else host + "/api/v4"
 
 
 def _web_mr(iid) -> str:
-    host = _gl().get("host", "https://gitlab-ro.qcraftai.com").rstrip("/")
+    host = _gl().get("host", "").rstrip("/")
     host = host[: -len("/api/v4")] if host.endswith("/api/v4") else host
-    return f"{host}/{_gl().get('project_path', 'root/qcraft')}/-/merge_requests/{iid}"
+    return f"{host}/{_gl().get('project_path', '')}/-/merge_requests/{iid}"
 
 
 def api(path, params=None):
@@ -214,7 +210,9 @@ def run_once() -> str:
         return "skip: gitlab.author_id 未配置"
     if not C.gitlab_token():
         return "skip: 无 GITLAB_TOKEN"
-    pid = _gl().get("project_id", 4)
+    if not _gl().get("host"):
+        return "skip: gitlab.host 未配置"
+    pid = _gl().get("project_id", 0)
     interval_min = int(C.module("mr_monitor").get("interval", 300)) // 60
 
     open_mrs = get_open_mrs(author)

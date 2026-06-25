@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
 
-# SPDX-FileCopyrightText: QCraft
-# SPDX-License-Identifier: Proprietary
-# All rights reserved.
-
 """
 coolest_bot.py — 飞书个人助手 bot（coolest）主程序
 收飞书消息 → ACK → Claude Code headless 回复。
@@ -43,7 +39,7 @@ import coolest_config as C
 
 # ─── PATH（确保子进程能找到 lark-cli / claude / node）──────────
 # 运行时探测 node 目录，避免硬编码用户名/版本号导致不可移植：
-# 1) $NVM_BIN  2) which node 的目录  3) 旧路径作 fallback。
+# 1) $NVM_BIN  2) which node 的目录。
 def _ensure_node_on_path():
     if shutil.which("lark-cli") and shutil.which("claude"):
         return
@@ -51,7 +47,6 @@ def _ensure_node_on_path():
     node = shutil.which("node")
     if node:
         candidates.append(os.path.dirname(node))
-    candidates.append("/home/qcraft/.nvm/versions/node/v20.20.2/bin")  # fallback
     for cand in candidates:
         if cand and os.path.isdir(cand):
             os.environ["PATH"] = cand + ":" + os.environ.get("PATH", "")
@@ -603,14 +598,14 @@ def download_image(message_id: str) -> str:
 
 # ─── GitLab helper ─────────────────────────────────────────
 def _gitlab_api_base() -> str:
-    host = C.gitlab().get("host", "https://gitlab-ro.qcraftai.com").rstrip("/")
+    host = C.gitlab().get("host", "").rstrip("/")
     return host if host.endswith("/api/v4") else host + "/api/v4"
 
 
 def _gitlab_web_mr(iid) -> str:
-    host = C.gitlab().get("host", "https://gitlab-ro.qcraftai.com").rstrip("/")
+    host = C.gitlab().get("host", "").rstrip("/")
     host = host[: -len("/api/v4")] if host.endswith("/api/v4") else host
-    path = C.gitlab().get("project_path", "root/qcraft")
+    path = C.gitlab().get("project_path", "")
     return f"{host}/{path}/-/merge_requests/{iid}"
 
 
@@ -721,13 +716,13 @@ _HELP = (
     "- `/tasks` — 列出在跑超 1 分钟的 claude 任务\n"
     "- `/tmux [目标 命令|cap 目标]` — 给 tmux 窗口发命令并回显（需 `/config tmux_send on`）\n"
     "- `/version` — 查看当前版本\n"
-    "- `/update` — 去 ~/qcraft 仓库找更新版本，有就 git pull + 重启（无文件拷贝）\n"
+    "- `/update` — 去规范代码源/当前仓库找更新版本，有就 git pull + 重启（无文件拷贝）\n"
     "- `/help` — 显示本帮助"
 )
 
 
 def cmd_update_self() -> str:
-    """自更新：后台拉起 coolestctl update，去 ~/qcraft 仓库找更新版本，
+    """自更新：后台拉起 coolestctl update，去规范代码源/当前仓库找更新版本，
     有新版本则就地 git pull + 重启（无文件拷贝）。detached 执行以扛重启。"""
     ctl = C.CODE_DIR / "coolestctl"
     if not ctl.exists():
@@ -742,7 +737,7 @@ def cmd_update_self() -> str:
     except Exception as e:
         return f"⚠️ 启动更新失败：{e}"
     return (
-        f"🔄 正在检查更新（当前 v{C.version()}）：去 ~/qcraft 仓库找更新版本…\n"
+        f"🔄 正在检查更新（当前 v{C.version()}）：去规范代码源/当前仓库找更新版本…\n"
         "有新版本会自动重启（重启后发开机问候）；已是最新则不动。"
     )
 

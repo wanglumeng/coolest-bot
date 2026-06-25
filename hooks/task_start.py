@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
 
-# SPDX-FileCopyrightText: QCraft
-# SPDX-License-Identifier: Proprietary
-# All rights reserved.
-
 """UserPromptSubmit hook — 记录任务开始时间 + 首行 prompt，按 session_id 存。
 仅处理 tmux 里的 claude（coolest 自己的 headless `claude -p` 无 TMUX_PANE），
 所以 bot 自身的 API 调用不会被监控。
