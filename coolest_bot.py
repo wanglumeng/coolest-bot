@@ -1203,10 +1203,49 @@ def _tmux(*args, timeout=8):
         return 1, "", str(e)
 
 
+def _tmux_targets() -> list:
+    """当前所有 pane 目标（session:window.pane 列表）。"""
+    rc, out, _ = _tmux(
+        "list-panes", "-a", "-F", "#{session_name}:#{window_index}.#{pane_index}"
+    )
+    return [l.strip() for l in out.splitlines() if l.strip()] if rc == 0 else []
+
+
+def _tmux_resolve(target: str):
+    """把用户给的目标归一到真实 pane，返回 (resolved|None, 可用目标列表)。
+    - 只取首个空白 token（防止把命令/换行/@人 等当成目标的一部分）；
+    - 精确匹配 session:window.pane；
+    - 接受 session:window 形式 → 该 window 第一个 pane；
+    - 无法解析则返回 (None, panes) 交给调用方给友好提示。"""
+    panes = _tmux_targets()
+    toks = (target or "").strip().split()
+    t = toks[0] if toks else ""
+    if not t:
+        return None, panes
+    if ":" not in t:
+        t = "0:" + t  # 没带冒号 → 默认 session 0，按 tab.pane（如 0.0/3.0）解析
+    if t in panes:
+        return t, panes
+    same_win = [p for p in panes if p.rsplit(".", 1)[0] == t]
+    if same_win:
+        return same_win[0], panes
+    return None, panes
+
+
+def _tmux_bad_target(target: str, panes: list) -> str:
+    raw = ((target or "").strip().split() or [target])[0]
+    listing = "、".join(f"`{p}`" for p in panes) if panes else "（当前无 tmux pane）"
+    return f"⚠️ 目标无效：`{raw}`。可用目标：{listing}\n（用 `/tmux` 看详情）"
+
+
 def _tmux_capture(target: str, n=None, header: bool = True) -> str:
+    resolved, panes = _tmux_resolve(target)
+    if not resolved:
+        return _tmux_bad_target(target, panes)
+    target = resolved
     rc, out, err = _tmux("capture-pane", "-p", "-t", target)
     if rc != 0:
-        return f"⚠️ 抓屏失败（目标 `{target}` 不存在？）：{err.strip()}"
+        return f"⚠️ 抓屏失败（目标 `{target}`）：{err.strip()}"
     lines = out.rstrip("\n").split("\n")
     if n:
         lines = lines[-n:]
@@ -1243,9 +1282,13 @@ def _tmux_list() -> str:
 
 
 def _tmux_send(target: str, command: str) -> str:
+    resolved, panes = _tmux_resolve(target)
+    if not resolved:
+        return _tmux_bad_target(target, panes)
+    target = resolved
     rc, _, err = _tmux("send-keys", "-t", target, "-l", command)
     if rc != 0:
-        return f"⚠️ 发送失败（目标 `{target}` 不存在？先 `/tmux` 看目标）：{err.strip()}"
+        return f"⚠️ 发送失败（目标 `{target}`）：{err.strip()}"
     _tmux("send-keys", "-t", target, "Enter")  # 回车提交
     time.sleep(1.5)  # 等输出
     n = int(C.module("tmux_send").get("capture_lines", 25))
