@@ -21,6 +21,7 @@ mr_monitor.py — 巡检名下 open MR 的风吹草动，经 coolest bot 发飞�
   - 独立运行：python3 mr_monitor.py
 配置全部走 coolest_config（gitlab.* / owner_open_id / modules.mr_monitor）。
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -172,8 +173,10 @@ def send_feishu(markdown):
     if not uid:
         print("WARN: owner_open_id 未配置，跳过发送", file=sys.stderr)
         return
+    # 幂等 key = 内容哈希：投递层若重试（首次已送达但 ack 超时）飞书按此去重，避免重复推送。
+    key = hashlib.md5(markdown.encode("utf-8")).hexdigest()
     # --markdown=value 等号形式：避免以 -/--- 开头的内容被 lark-cli 当 flag
-    subprocess.run(
+    r = subprocess.run(
         [
             "lark-cli",
             "im",
@@ -183,8 +186,16 @@ def send_feishu(markdown):
             "--user-id",
             uid,
             f"--markdown={markdown}",
+            f"--idempotency-key={key}",
         ],
+        capture_output=True,
+        text=True,
         check=False,
+    )
+    # mr_monitor 在 coolest 线程内 print 到 stderr → 落进 coolest_bot.log（恢复推送可观测性）
+    print(
+        f"[mr_monitor] send rc={r.returncode} key={key[:8]} len={len(markdown)}",
+        file=sys.stderr,
     )
 
 

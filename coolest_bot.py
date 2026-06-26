@@ -20,6 +20,8 @@ coolest_bot.py — 飞书个人助手 bot（coolest）主程序
 所有配置走 coolest_config（三层：系统读取 / 身份集成 / 模块开关）。
 运行态全在 BASE_DIR/var（session / 记忆 / 日志 / 各 state）。
 """
+import hashlib
+import fcntl
 import json
 import logging
 import os
@@ -123,10 +125,20 @@ def _lark_send(uid: str, text: str, *, markdown: bool = True):
         # 用 --flag=value 等号形式：否则当 text 以 -/--/--- 开头（如 markdown 分隔线、
         # 列表项）时，lark-cli 会把它当命令行 flag 解析报 "bad flag syntax"。
         base = ["lark-cli", "im", "+messages-send", "--as", "bot", "--user-id", uid]
+        # 幂等 key（含秒级时间戳）：同一次发送（含 lark-cli 内部重试）共用 key 去重；
+        # 不同时刻的相同回复仍各自送达，不会误删用户重复提问的回复。
+        key = hashlib.md5(
+            f"{int(time.time())}:{uid}:{text}".encode("utf-8")
+        ).hexdigest()
         if markdown:
-            cmd = base + [f"--markdown={text}"]
+            cmd = base + [f"--markdown={text}", f"--idempotency-key={key}"]
         else:
-            cmd = base + ["--msg-type", "text", f"--text={text}"]
+            cmd = base + [
+                "--msg-type",
+                "text",
+                f"--text={text}",
+                f"--idempotency-key={key}",
+            ]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         if r.returncode != 0:
             log.error("_lark_send rc=%d %s", r.returncode, r.stderr[:200])
@@ -1215,7 +1227,7 @@ def _tmux_resolve(target: str):
     """把用户给的目标归一到真实 pane，返回 (resolved|None, 可用目标列表)。
     - 只取首个空白 token（防止把命令/换行/@人 等当成目标的一部分）；
     - 精确匹配 session:window.pane；
-    - 接受 session:window 形式 → 该 window 第一个 pane；
+    - 只给到 window（无 .pane）→ 默认该 window 的 pane .0（如 4 → 0:4.0）；
     - 无法解析则返回 (None, panes) 交给调用方给友好提示。"""
     panes = _tmux_targets()
     toks = (target or "").replace("\\n", " ").strip().split()
@@ -1226,6 +1238,11 @@ def _tmux_resolve(target: str):
         t = "0:" + t  # 没带冒号 → 默认 session 0，按 tab.pane（如 0.0/3.0）解析
     if t in panes:
         return t, panes
+    # 只给到 window（无 .pane）→ 默认 pane .0（如 4 → 0:4.0、0:4 → 0:4.0）
+    if "." not in t.split(":", 1)[1]:
+        cand = t + ".0"
+        if cand in panes:
+            return cand, panes
     same_win = [p for p in panes if p.rsplit(".", 1)[0] == t]
     if same_win:
         return same_win[0], panes
@@ -1442,8 +1459,40 @@ JQ = (
 )
 
 
+# 单实例锁：进程级 flock，全局持有到进程退出（防多实例并发导致重复推送）。
+_singleton_fd = None
+
+
+def acquire_singleton() -> bool:
+    """抢独占 flock。已有活实例持锁 → 返回 False，调用方应退出。
+
+    根因记录：曾因 restart/切源没杀干净旧进程，两个 coolest 并存、各自
+    mr_monitor 轮询相位错开约 1 分钟，把同一条动态发两遍。flock 保证全机
+    只跑一个实例——无论被 coolestctl / 直接 python / 自启 怎么拉起。
+    fd 不设 close-on-exec 由 Python3 默认保证（子进程不继承，不会误占锁）。
+    """
+    global _singleton_fd
+    C.ensure_var()
+    fd = open(C.VAR_DIR / "coolest_bot.lock", "w")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fd.close()
+        return False
+    fd.truncate(0)
+    fd.write(str(os.getpid()))
+    fd.flush()
+    _singleton_fd = fd  # 全局保活：fd 一旦 GC 关闭，锁就释放
+    return True
+
+
 def main():
     C.ensure_var()
+    if not acquire_singleton():
+        log.error(
+            "另一个 coolest 实例已在运行（flock 锁被占用）。" "本次启动退出以避免重复推送；如需重启请用 coolestctl restart。"
+        )
+        sys.exit(0)
     if not owner():
         log.warning(
             "owner_open_id 未配置！主动推送（心跳/任务完成/早报）将无目标。" "请在 %s 填 owner_open_id。",

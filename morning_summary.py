@@ -14,6 +14,7 @@ morning_summary.py — 结构化早报，直接调 API（不过 Claude），经 
   - 作为模块：coolest_bot 的 morning_thread 到点调用 send_summary()
   - 独立运行：python3 morning_summary.py
 """
+import hashlib
 import json
 import subprocess
 import sys
@@ -138,6 +139,8 @@ def send_summary() -> bool:
         print("WARN: owner_open_id 未配置，跳过早报", file=sys.stderr)
         return False
     msg = build_message()
+    # 幂等 key：3 次重试共用同一 key，若某次「超时但其实已送达」飞书按此去重，避免重复早报。
+    key = hashlib.md5(msg.encode("utf-8")).hexdigest()
     for attempt in (1, 2, 3):
         try:
             r = subprocess.run(
@@ -151,6 +154,7 @@ def send_summary() -> bool:
                     "--user-id",
                     uid,
                     f"--markdown={msg}",
+                    f"--idempotency-key={key}",
                 ],
                 capture_output=True,
                 text=True,

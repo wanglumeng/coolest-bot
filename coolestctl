@@ -54,11 +54,19 @@ set_source() {
   ln -sfn "$1/coolestctl" "$DATA_DIR/coolestctl"   # 符号链接（指针，无拷贝）
 }
 
-is_running() {
-  [[ -f "$PID_FILE" ]] || return 1
-  local pid; pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+# 在跑的 coolest_bot 进程 pid（pidfile 的 + pgrep 兜底，去重、仅留活的）
+# pidfile 失效（旧进程非 coolestctl 拉起 / pidfile 被覆盖）时仍能找到真进程，
+# 保证 stop/restart/update 不留残：曾因残留实例并存导致重复推送。
+all_running_pids() {
+  {
+    [[ -f "$PID_FILE" ]] && cat "$PID_FILE" 2>/dev/null
+    pgrep -f '[c]oolest_bot\.py' 2>/dev/null
+  } | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -u | while read -r p; do
+    kill -0 "$p" 2>/dev/null && echo "$p"
+  done
 }
+
+is_running() { [[ -n "$(all_running_pids)" ]]; }
 
 ensure_config() {
   mkdir -p "$VAR_DIR"
@@ -110,11 +118,14 @@ cmd_start() {
 }
 
 cmd_stop() {
-  if ! is_running; then c_ylw "未在运行"; rm -f "$PID_FILE"; return 0; fi
-  local pid; pid="$(cat "$PID_FILE")"
-  kill "$pid" 2>/dev/null || true
+  local pids; pids="$(all_running_pids)"
+  if [[ -z "$pids" ]]; then c_ylw "未在运行"; rm -f "$PID_FILE"; return 0; fi
+  # shellcheck disable=SC2086
+  kill $pids 2>/dev/null || true
   for _ in 1 2 3 4 5 6; do is_running || break; sleep 0.5; done
-  is_running && kill -9 "$pid" 2>/dev/null || true
+  pids="$(all_running_pids)"
+  # shellcheck disable=SC2086
+  [[ -n "$pids" ]] && kill -9 $pids 2>/dev/null || true
   rm -f "$PID_FILE"
   c_grn "✓ 已停止"
 }
