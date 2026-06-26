@@ -20,8 +20,8 @@ coolest_bot.py — 飞书个人助手 bot（coolest）主程序
 所有配置走 coolest_config（三层：系统读取 / 身份集成 / 模块开关）。
 运行态全在 BASE_DIR/var（session / 记忆 / 日志 / 各 state）。
 """
-import hashlib
 import fcntl
+import hashlib
 import json
 import logging
 import os
