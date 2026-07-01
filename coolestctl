@@ -8,6 +8,7 @@
 #
 #   install              生成 ~/coolest-bot/{config.json,var}，建 coolestctl 符号链接，不启动
 #   start | stop | restart | status | logs [-f]
+#   boot-start           开机自启专用：先等网络/DNS 就绪再 start（@reboot 用它，规避网络未起启动失败）
 #   update [--pull]      去规范代码源/当前仓库找更新版本，有则（可选 git pull 后）切到新版重启
 #   uninstall [--purge]  停进程并移除 hook / 自启 / 符号链接；--purge 连 ~/coolest-bot 一起删
 #   enable-tmux-monitor | disable-tmux-monitor       注册 / 移除 tmux 任务监控 hook
@@ -115,6 +116,23 @@ cmd_start() {
   sleep 1
   if is_running; then c_grn "✓ 已启动 v$(read_version "$src")（pid $(cat "$PID_FILE")）  日志：$LOG_FILE"
   else c_red "✗ 启动失败，看日志："; tail -n 20 "$LOG_FILE" 2>/dev/null; exit 1; fi
+}
+
+# 开机自启专用：@reboot 触发时网络/DNS 常还没起，飞书 token 拉取会失败导致进程秒退。
+# 先轮询 DNS 就绪（默认最多 ~120s）再 start；超时也照常尝试启动，不阻塞开机。
+cmd_boot_start() {
+  mkdir -p "$VAR_DIR"
+  local host="accounts.feishu.cn" timeout=120 waited=0
+  while (( waited < timeout )); do
+    getent hosts "$host" >/dev/null 2>&1 && break
+    sleep 3; waited=$((waited + 3))
+  done
+  if getent hosts "$host" >/dev/null 2>&1; then
+    echo "$(date '+%F %T') [boot-start] network ready after ${waited}s, starting" >>"$LOG_FILE"
+  else
+    echo "$(date '+%F %T') [boot-start] network NOT ready after ${timeout}s, starting anyway" >>"$LOG_FILE"
+  fi
+  cmd_start
 }
 
 cmd_stop() {
@@ -237,7 +255,7 @@ cmd_enable_tmux_monitor() {
 cmd_disable_tmux_monitor() { tmux_monitor_hook disable >/dev/null; c_grn "✓ 已移除 tmux 任务监控 hook"; }
 
 cmd_enable_autostart() {
-  local line="@reboot $DATA_DIR/coolestctl start $AUTOSTART_TAG"
+  local line="@reboot $DATA_DIR/coolestctl boot-start $AUTOSTART_TAG"
   ( crontab -l 2>/dev/null | grep -v "$AUTOSTART_TAG"; echo "$line" ) | crontab -
   c_grn "✓ 已设开机自启（@reboot）"
 }
@@ -265,6 +283,7 @@ usage() { sed -n '2,30p' "$SELF" | sed 's/^# \{0,1\}//'; }
 case "${1:-}" in
   install)            cmd_install ;;
   start)              cmd_start ;;
+  boot-start)         cmd_boot_start ;;
   stop)               cmd_stop ;;
   restart)            cmd_stop; cmd_start ;;
   status)             cmd_status ;;
