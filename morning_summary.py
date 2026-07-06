@@ -9,6 +9,7 @@ morning_summary.py — 结构化早报，直接调 API（不过 Claude），经 
   - 我的 open MR 状态（show_mr）
   - nightly-build 最新（show_nightly）
   - sync_knowledge_index 最近一行（sync_log 路径存在时）
+  - 日线文档同步（飞书→本地镜像 / 设计→Notion）结果（show_docs_sync + docs_sync_status）
 
 用法：
   - 作为模块：coolest_bot 的 morning_thread 到点调用 send_summary()
@@ -16,6 +17,7 @@ morning_summary.py — 结构化早报，直接调 API（不过 Claude），经 
 """
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import time
@@ -25,10 +27,81 @@ from pathlib import Path
 
 import coolest_config as C
 
+_CITY_CODE_CACHE = {}  # 城市名 -> 编号，解析一次后复用
+
+
+def _city_code(city: str) -> str:
+    # 中国天气网按城市名搜编号（JSONP）：无需硬编码，取精确同名结果的编号。结果缓存。
+    if city in _CITY_CODE_CACHE:
+        return _CITY_CODE_CACHE[city]
+    url = f"http://toy1.weather.com.cn/search?cityname={urllib.parse.quote(city)}&callback=c"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Referer": "http://www.weather.com.cn/",
+                "User-Agent": "curl/7.68",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=6) as r:
+            txt = r.read().decode("utf-8", "ignore")
+        # 形如 c([{"ref":"101010100~beijing~北京~Beijing~..."}, ...])
+        code = None
+        for cd, name in re.findall(r'"ref":"(\d[0-9A-Za-z]*)~[^~]*~([^~]+)~', txt):
+            if name == city:  # 精确同名优先，避免命中景点/区县
+                code = cd
+                break
+        if not code:
+            m = re.findall(r'"ref":"(\d[0-9A-Za-z]*)~', txt)
+            code = m[0] if m else None
+        if code:
+            _CITY_CODE_CACHE[city] = code
+        return code
+    except Exception:
+        return None
+
 
 def _weather(city: str) -> str:
+    # 优先国内源（中国天气网/itboy）：按城市名查编号 -> itboy 取天气；失败再回退 wttr.in。
+    code = _city_code(city)
+    if code:
+        w = _weather_itboy(code)
+        if w:
+            return w
+    return _weather_wttr(city) or "（获取失败）"
+
+
+def _weather_itboy(code: str) -> str:
+    url = f"http://t.weather.itboy.net/api/weather/city/{code}"
+    for i in range(3):  # 间歇超时/限流，重试几次
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "curl/7.68"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                d = json.loads(r.read().decode())
+            if d.get("status") == 200 and d.get("data"):
+                data = d["data"]
+                fc = (data.get("forecast") or [{}])[0]
+                parts = []
+                if fc.get("type"):
+                    parts.append(fc["type"])  # 晴 / 多云 / 阴 …
+                if data.get("wendu"):
+                    parts.append(f"{data['wendu']}°C")  # 实时温度
+                if data.get("shidu"):
+                    parts.append(f"💧{data['shidu']}")  # 湿度(含%)
+                if fc.get("fx") or fc.get("fl"):
+                    parts.append(f"🌬{fc.get('fx', '')}{fc.get('fl', '')}")  # 风向+风力
+                if parts:
+                    return ", ".join(parts)
+        except Exception:
+            pass
+        if i < 2:
+            time.sleep(1.5)
+    return ""
+
+
+def _weather_wttr(city: str) -> str:
     url = f"https://wttr.in/{urllib.parse.quote(city)}?format=%C,+%t,+💧%h,+🌬%w&m"
-    for i in range(3):  # wttr.in 间歇超时/限流，重试几次
+    for i in range(3):  # wttr.in 境外，间歇超时/限流，重试几次
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "curl/7.68"})
             with urllib.request.urlopen(req, timeout=8) as r:
@@ -39,7 +112,7 @@ def _weather(city: str) -> str:
             pass
         if i < 2:
             time.sleep(1.5)
-    return "（获取失败）"
+    return ""
 
 
 def _quote() -> str:
@@ -105,6 +178,22 @@ def _nightly_block() -> str:
     return f"❌ 失败  commit: {head}  耗时: {dur}\n   原因: {note}"
 
 
+def _docs_sync_block(status_path: str) -> str:
+    """读日线文档同步状态文件（sync_docs_daily.sh 写的 JSON），汇成一行早报。"""
+    try:
+        d = json.loads(Path(status_path).read_text())
+    except Exception:
+        return "⚠️ 无记录"
+    icon = "✅" if d.get("ok") else "⚠️"
+    mirror = d.get("mirror", "?")
+    notion = d.get("notion", "?")
+    bitable = d.get("bitable", "")
+    msg = f"{icon} {d.get('ts','?')}\n   {mirror}\n   {notion}"
+    if bitable:
+        msg += f"\n   bitable: {bitable}"
+    return msg
+
+
 def build_message() -> str:
     m = C.module("morning_summary")
     city = m.get("city", "北京")
@@ -129,6 +218,15 @@ def build_message() -> str:
             blocks.append(f"**📚 sync_knowledge_index**\n✅ {last}")
         except Exception:
             pass
+    docs_sync_status = C.expand(m.get("docs_sync_status", ""))
+    if (
+        m.get("show_docs_sync", False)
+        and docs_sync_status
+        and Path(docs_sync_status).exists()
+    ):
+        blocks.append(
+            f"**📄 文档同步（镜像 / Notion）**\n{_docs_sync_block(docs_sync_status)}\n"
+        )
     return "\n".join(blocks).rstrip()
 
 

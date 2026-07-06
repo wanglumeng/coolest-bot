@@ -95,6 +95,9 @@ DEFAULTS = {
             "show_nightly": False,
             "show_sync": False,
             "sync_log": "",  # 可选外部集成日志路径；留空则早报不显示该段
+            # 日线文档同步（飞书→本地镜像 / 设计→Notion）结果，读 sync_docs_daily.sh 写的状态文件
+            "show_docs_sync": False,
+            "docs_sync_status": "~/docs/logs/sync_docs_daily.status.json",
         },
         "tmux_monitor": {  # tmux 里的 claude 任务跑完（>阈值）推送
             "enabled": False,  # 需挂 claude hook，见 README；默认关、零侵入

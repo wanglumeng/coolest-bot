@@ -34,7 +34,9 @@
       "show_mr": true,
       "show_nightly": false,
       "show_sync": false,
-      "sync_log": "~/docs/logs/sync_knowledge_index.log"
+      "sync_log": "~/docs/logs/sync_knowledge_index.log",
+      "show_docs_sync": false,
+      "docs_sync_status": "~/docs/logs/sync_docs_daily.status.json"
     },
     "tmux_monitor": {
       "enabled": false,

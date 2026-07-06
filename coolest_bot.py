@@ -380,14 +380,25 @@ def _resolve_timeout(items):
 # ─── Model override ────────────────────────────────────────
 MODEL_ALIASES = {
     "opus": "claude-opus-4-8",
-    "sonnet": "claude-sonnet-4-6",
+    "sonnet": "claude-sonnet-5",
+    "sonnet5": "claude-sonnet-5",
+    "sonnet4": "claude-sonnet-4-6",
     "haiku": "claude-haiku-4-5-20251001",
     "fable": "claude-fable-5",
 }
 
 
 def _resolve_model(name: str) -> str:
-    return MODEL_ALIASES.get(name.strip().lower(), name.strip())
+    raw = name.strip()
+    key = raw.lower()
+    if key in MODEL_ALIASES:
+        return MODEL_ALIASES[key]
+    # 宽容口语写法：sonnet 5 / sonnet-5 / sonnet 5.0 / opus 4.8 …
+    norm = re.sub(r"[\s._-]+", "", key)  # 去空格/点/下划线/连字符
+    norm = re.sub(r"(\d)0+$", r"\1", norm)  # 5.0→5, 4.80→4.8 尾零收敛
+    if norm in MODEL_ALIASES:
+        return MODEL_ALIASES[norm]
+    return raw
 
 
 DEFAULT_MODEL = _resolve_model(_BEH.get("default_model", "sonnet"))
