@@ -20,6 +20,7 @@ coolest_bot.py — 飞书个人助手 bot（coolest）主程序
 所有配置走 coolest_config（三层：系统读取 / 身份集成 / 模块开关）。
 运行态全在 BASE_DIR/var（session / 记忆 / 日志 / 各 state）。
 """
+import datetime as dt
 import fcntl
 import hashlib
 import json
@@ -184,6 +185,81 @@ def send_feishu(text: str, uid: str = None):
         _lark_send(uid, chunk, markdown=True)
         if i < len(chunks) - 1:
             time.sleep(0.3)
+
+
+def send_card(
+    title: str,
+    body_md: str,
+    uid: str = None,
+    template: str = "blue",
+    buttons: list = None,
+):
+    """发飞书交互卡片（header 上色做消息分级）。任何失败自动降级为纯文本，保证消息不丢。
+
+    template 取飞书 header 主题色，约定：
+      green  = tmux 任务完成（后台流水，低调）
+      blue   = MR 动态（后台流水，可点进去）
+      orange = 提醒 / 需你决策（要你注意）
+      red    = 任务出错
+    buttons: [(文本, url), …] → 生成跳转按钮（url 为空的项跳过）。
+    """
+    uid = uid or owner()
+    if not uid:
+        log.error("send_card: 空 uid（owner_open_id 未配置？）")
+        return
+    # 用 markdown 组件（非 div+lark_md）：飞书卡片里 <font> 上色写法要它才渲染。
+    elements = [{"tag": "markdown", "content": body_md}]
+    btns = [b for b in (buttons or []) if b and b[1]]
+    if btns:
+        elements.append(
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": t},
+                        "url": u,
+                        "type": "default",
+                    }
+                    for t, u in btns
+                ],
+            }
+        )
+    card = {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": template,
+        },
+        "elements": elements,
+    }
+    try:
+        content = json.dumps(card, ensure_ascii=False)
+        key = hashlib.md5(
+            f"{int(time.time())}:{uid}:{title}:{body_md}".encode("utf-8")
+        ).hexdigest()
+        cmd = [
+            "lark-cli",
+            "im",
+            "+messages-send",
+            "--as",
+            "bot",
+            "--user-id",
+            uid,
+            "--msg-type",
+            "interactive",
+            f"--content={content}",
+            f"--idempotency-key={key}",
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            log.error("send_card rc=%d %s → 降级纯文本", r.returncode, r.stderr[:200])
+            send_feishu(f"**{title}**\n\n{body_md}", uid=uid)
+        else:
+            log.info("card ok (%s → %s)", title, uid)
+    except Exception as e:
+        log.error("send_card exc: %s → 降级纯文本", e)
+        send_feishu(f"**{title}**\n\n{body_md}", uid=uid)
 
 
 def send_ack(sender: str):
@@ -687,7 +763,9 @@ def cmd_mrs() -> str:
         iid = mr.get("iid", "?")
         title = mr.get("title", "")[:45]
         draft = "**[Draft]** " if mr.get("draft") or mr.get("work_in_progress") else ""
-        lines.append(f"- [{draft}!{iid}]({_gitlab_web_mr(iid)}) {title}")
+        # MR 号用加粗纯文本、URL 单独一行：避免 `[!iid](url)` 在飞书手机端把号吞掉
+        # （手机端 lark_md 对方括号内 `!` 开头 + 紧跟链接的处理与电脑端不同）。
+        lines.append(f"- **!{iid}** {draft}{title}\n  {_gitlab_web_mr(iid)}")
     return "\n".join(lines)
 
 
@@ -735,6 +813,7 @@ _HELP = (
     "- `/build` — nightly-build 最新状态\n"
     "- `/mrs` — 我的 open MR 列表\n"
     "- `/weather [城市]` — 天气\n"
+    "- `/remind <时间> <内容>` — 定时提醒（到点橙卡）；`/remind list` 查看 · `/remind del <序号>` 删\n"
     "- `/cd [路径]` — 查看/切换 Claude 工作目录\n"
     "- `/tasks` — 列出在跑超 1 分钟的 claude 任务\n"
     "- `/tmux [目标 命令|cap 目标]` — 给 tmux 窗口发命令并回显（需 `/config tmux_send on`）\n"
@@ -811,6 +890,180 @@ def cmd_version(args: str = "") -> str:
     return f"📦 coolest v{C.version()}（代码：{C.CODE_DIR}）"
 
 
+# ─── /remind 定时提醒 ──────────────────────────────────────
+# 提醒持久化到 var/reminders.json，reminder_thread 轮询到点用 🟠橙卡推送；
+# 落盘 → 扛重启/OOM（供 supervisor 拉回后继续待触发）。
+REMINDERS_FILE = C.VAR_DIR / "reminders.json"
+_reminders_lock = threading.Lock()
+# 新提醒写入/删除时 set()，唤醒 reminder_thread 立即重算下次唤醒时刻（事件驱动，非固定轮询）
+_reminder_wake = threading.Event()
+
+
+def _load_reminders() -> list:
+    try:
+        if REMINDERS_FILE.exists():
+            return json.loads(REMINDERS_FILE.read_text() or "[]")
+    except Exception as e:
+        log.error("load reminders: %s", e)
+    return []
+
+
+def _save_reminders(items: list):
+    try:
+        tmp = str(REMINDERS_FILE) + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(items, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, str(REMINDERS_FILE))
+    except Exception as e:
+        log.error("save reminders: %s", e)
+
+
+def parse_when(s: str, now: float = None):
+    """把中英文时间表达解析成目标 epoch（失败返回 None）。now 便于单测注入。
+    支持：相对「30分钟后 / 2小时后 / 90s / 1天后」；绝对「明天9:00 / 今天20点 / 18:30」。
+    """
+    now = now if now is not None else time.time()
+    base = dt.datetime.fromtimestamp(now)
+    t = (s or "").strip()
+    m = re.match(
+        r"^(\d+)\s*(秒|s|sec|分钟|分|min|m|小时|时|h|hour|天|日|day|d)\s*(后|later)?$",
+        t,
+        re.I,
+    )
+    if m:
+        n, unit = int(m.group(1)), m.group(2).lower()
+        mult = (
+            1
+            if unit in ("秒", "s", "sec")
+            else 60
+            if unit in ("分钟", "分", "min", "m")
+            else 3600
+            if unit in ("小时", "时", "h", "hour")
+            else 86400
+        )
+        return now + n * mult
+    day_off = 0
+    dmatch = re.match(r"^(今天|明天|后天|tomorrow|today)?\s*(.*)$", t)
+    label, rest = dmatch.group(1), dmatch.group(2)
+    if label in ("明天", "tomorrow"):
+        day_off = 1
+    elif label == "后天":
+        day_off = 2
+    hm = re.match(r"^(\d{1,2})\s*[:：点]\s*(\d{1,2})?\s*分?$", rest.strip())
+    if hm:
+        hh, mm = int(hm.group(1)), int(hm.group(2) or 0)
+        if hh > 23 or mm > 59:
+            return None
+        target = base.replace(
+            hour=hh, minute=mm, second=0, microsecond=0
+        ) + dt.timedelta(days=day_off)
+        if target.timestamp() <= now and day_off == 0:
+            target += dt.timedelta(days=1)  # 只写了时刻且今天已过 → 顺延到明天
+        return target.timestamp()
+    return None
+
+
+def _fmt_at(epoch: float) -> str:
+    return dt.datetime.fromtimestamp(epoch).strftime("%m-%d %H:%M")
+
+
+_REMIND_USAGE = (
+    "用法：`/remind <时间> <内容>`\n"
+    "例：`/remind 30分钟后 起身活动` · `/remind 明天9:00 站会` · `/remind 18:30 下班`\n"
+    "管理：`/remind list` 查看 · `/remind del <序号>` 删除"
+)
+
+
+def cmd_remind(args: str = "") -> str:
+    a = (args or "").strip()
+    if not a or a in ("list", "ls", "列表"):
+        with _reminders_lock:
+            items = sorted(_load_reminders(), key=lambda x: x.get("at", 0))
+        if not items:
+            return "**🔔 提醒**\n" + _REMIND_USAGE
+        lines = [
+            f"{i+1}. [{_fmt_at(it['at'])}] {it['text']}" for i, it in enumerate(items)
+        ]
+        return "**🔔 待触发提醒（%d）**\n%s" % (len(items), "\n".join(lines))
+    d = re.match(r"^(del|rm|delete|删除|删)\s+(\d+)$", a, re.I)
+    if d:
+        idx = int(d.group(2)) - 1
+        with _reminders_lock:
+            items = sorted(_load_reminders(), key=lambda x: x.get("at", 0))
+            if 0 <= idx < len(items):
+                gone = items.pop(idx)
+                _save_reminders(items)
+                _reminder_wake.set()
+                return f"🗑️ 已删除：[{_fmt_at(gone['at'])}] {gone['text']}"
+        return "没有这个序号，先 `/remind list` 看看。"
+    # 新建：首段当时间；若首段解析失败，再试「前两段合并」（如 "明天 9:00"）
+    when, text = None, ""
+    p1 = a.split(None, 1)
+    if p1:
+        when = parse_when(p1[0])
+        text = p1[1].strip() if len(p1) > 1 else ""
+    if when is None:
+        p2 = a.split(None, 2)
+        if len(p2) >= 2:
+            when = parse_when(p2[0] + p2[1])
+            if when is not None:
+                text = p2[2].strip() if len(p2) > 2 else ""
+    if when is None:
+        return "没看懂时间。" + _REMIND_USAGE
+    if not text:
+        return "提醒内容不能为空：`/remind <时间> <内容>`"
+    item = {"id": int(now_ms()), "at": when, "text": text, "target": owner()}
+    with _reminders_lock:
+        items = _load_reminders()
+        items.append(item)
+        _save_reminders(items)
+    _reminder_wake.set()
+    return f"✅ 已设提醒：**[{_fmt_at(when)}]** {text}"
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def reminder_thread():
+    """事件驱动的提醒调度：处理到点提醒 → 睡到「下一条最近提醒」的时刻（而非固定 15s
+    轮询，几乎零延迟且不空转）；新增/删除提醒会 set(_reminder_wake) 立即唤醒重算。
+    上限 3600s 兜底：防外部直接改 reminders.json（不经 cmd_remind、不会 set 事件）时错过。
+    """
+    while True:
+        try:
+            now = time.time()
+            due = []
+            with _reminders_lock:
+                items = _load_reminders()
+                keep = [it for it in items if it.get("at", 0) > now]
+                due = [it for it in items if it.get("at", 0) <= now]
+                if due:
+                    _save_reminders(keep)
+            for it in due:
+                send_card(
+                    "🔔 提醒",
+                    it.get("text", ""),
+                    uid=it.get("target") or owner(),
+                    template="orange",
+                )
+                log.info("reminder fired: %s", str(it.get("text", ""))[:40])
+            # 算出到下一条最近提醒还有多久，睡到那个时刻（有新增/删除会被 wake 提前唤醒）
+            with _reminders_lock:
+                future = [
+                    it.get("at", 0)
+                    for it in _load_reminders()
+                    if it.get("at", 0) > time.time()
+                ]
+            nap = (min(future) - time.time()) if future else 3600
+            nap = max(1.0, min(nap, 3600.0))
+            _reminder_wake.wait(nap)
+            _reminder_wake.clear()
+        except Exception as e:
+            log.error("reminder_thread: %s", e)
+            time.sleep(15)
+
+
 # 指令分派表：别名 → handler(args:str)->str。集中注册，handle_command 保持低复杂度。
 def _build_commands() -> dict:
     table: dict = {}
@@ -834,6 +1087,7 @@ def _build_commands() -> dict:
     reg(("tmux", "窗口"), cmd_tmux)
     reg(("timeout", "超时", "to"), cmd_timeout)
     reg(("heartbeat", "心跳", "提醒", "hb"), cmd_heartbeat)
+    reg(("remind", "提醒我", "remindme", "闹钟"), cmd_remind)
     reg(("config", "配置", "cfg"), cmd_config)
     reg(("model", "模型", "m"), cmd_model)
     reg(("help", "帮助", "h", "?"), lambda a: _HELP)
@@ -1139,7 +1393,9 @@ def worker():
             send_feishu(resp, uid=sender)
         except Exception as e:
             log.error("worker exc: %s", e)
-            send_feishu(f"（出错：{e}）", uid=sender)
+            send_card(
+                "⚠️ 任务出错", f"处理你的消息时出错，需你留意：\n\n{_hl(e)}", uid=sender, template="red"
+            )
         finally:
             stop_ev.set()
             mq.task_done()
@@ -1151,15 +1407,20 @@ def _fmt_dur(sec: int) -> str:
     return f"{m}m{s:02d}s" if m else f"{s}s"
 
 
+def _hl(v) -> str:
+    """卡片里高亮一个值：加粗 + 蓝色。飞书卡片无行内 code，用它做等效视觉强调。"""
+    return f'**<font color="blue">{v}</font>**'
+
+
 def format_task_event(e: dict) -> str:
+    """tmux 任务完成卡片的正文（不含标题，标题由卡片 header 承担）。"""
     lines = [
-        "✅ **tmux 任务完成**",
-        f"窗口: `{e.get('win', '?')}`",
-        f"耗时: {_fmt_dur(e.get('elapsed', 0))}",
+        f"**窗口:** {_hl(e.get('win', '?'))}",
+        f"**耗时:** {_fmt_dur(e.get('elapsed', 0))}",
     ]
     first = (e.get("first") or "").strip()
     if first:
-        lines.append(f"首句: {first}")
+        lines.append(f"**首句:** {first}")
     return "\n".join(lines)
 
 
@@ -1177,7 +1438,7 @@ def tmux_monitor_watcher(events_dir: str):
                 except Exception:
                     os.remove(path)
                     continue
-                send_feishu(format_task_event(e))
+                send_card("✅ tmux 任务完成", format_task_event(e), template="green")
                 log.info("tmux_monitor push: %s %ds", e.get("win"), e.get("elapsed"))
                 os.remove(path)
         except Exception as ex:
@@ -1525,6 +1786,7 @@ def main():
         log.warning("bot_open_id 未配置/探测失败：群聊 @ 触发将不可用（私聊不受影响）")
 
     threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=reminder_thread, daemon=True).start()
     start_modules()
 
     ev = subprocess.Popen(

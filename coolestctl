@@ -33,7 +33,10 @@ NODE_BIN="${NVM_BIN:-}"
 [[ -n "$NODE_BIN" && -d "$NODE_BIN" ]] && export PATH="$NODE_BIN:$PATH"
 
 VAR_DIR="$DATA_DIR/var"
-PID_FILE="$VAR_DIR/coolest_bot.pid"
+PID_FILE="$VAR_DIR/coolest_bot.pid"          # bot 子进程 pid
+SUP_PID_FILE="$VAR_DIR/supervisor.pid"       # supervisor 守护父进程 pid
+STOP_FLAG="$VAR_DIR/stop.requested"          # 主动 stop 标记：supervisor 见到即退出、不重起
+RUNNING_VER_FILE="$VAR_DIR/running_version"  # supervisor 启动时记录它实际加载的代码版本（update 据此识别运行进程滞后）
 LOG_FILE="$VAR_DIR/coolest_bot.log"
 SRC_PTR="$VAR_DIR/source"           # 记录当前运行用的代码源目录
 SETTINGS="$HOME/.claude/settings.json"
@@ -65,9 +68,22 @@ all_running_pids() {
   } | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -u | while read -r p; do
     kill -0 "$p" 2>/dev/null && echo "$p"
   done
+  # 恒返回 0：while-read/grep 无匹配会以非 0 结束，配合 set -euo pipefail 时
+  # `pids="$(all_running_pids)"` 会因命令替换非 0 而误触发 set -e 退出（restart bug 根因）。
+  return 0
 }
 
 is_running() { [[ -n "$(all_running_pids)" ]]; }
+
+# supervisor 守护父进程是否在跑（bot 重起间隙 bot 短暂 down 时，用它判断"整体在运行"，
+# 避免误判为 stopped 而重复起一个 supervisor）
+supervisor_running() {
+  [[ -f "$SUP_PID_FILE" ]] || return 1
+  local sp; sp="$(cat "$SUP_PID_FILE" 2>/dev/null)"
+  [[ -n "$sp" ]] && kill -0 "$sp" 2>/dev/null
+}
+# 整体在运行 = bot 活着 或 supervisor 活着（守护会把 bot 拉回来）
+alive() { is_running || supervisor_running; }
 
 ensure_config() {
   mkdir -p "$VAR_DIR"
@@ -106,16 +122,55 @@ EOF
 }
 
 cmd_start() {
-  is_running && { c_ylw "已在运行（pid $(cat "$PID_FILE")）"; return 0; }
+  alive && { c_ylw "已在运行（pid $(cat "$PID_FILE" 2>/dev/null)）"; return 0; }
   ensure_config || die "请先填好 config.json 再 start"
   [[ -f "$SRC_PTR" ]] || set_source "$SRC_DIR"
-  local src; src="$(current_source)"
   mkdir -p "$VAR_DIR"
-  COOLEST_HOME="$DATA_DIR" setsid "$PYTHON" "$src/coolest_bot.py" >>"$LOG_FILE" 2>&1 < /dev/null &
-  echo $! > "$PID_FILE"
-  sleep 1
-  if is_running; then c_grn "✓ 已启动 v$(read_version "$src")（pid $(cat "$PID_FILE")）  日志：$LOG_FILE"
+  rm -f "$STOP_FLAG"          # 清掉上次的停止标记，允许 supervisor 守护
+  # 起 supervisor 守护父进程（自管理，不碰 systemd/crontab）：子 bot 被 OOM/崩溃/信号杀掉
+  # 后自动重起；机器重启仍由已有的 @reboot 兜。setsid 脱离终端常驻。
+  COOLEST_HOME="$DATA_DIR" setsid "$SELF" _supervise >>"$LOG_FILE" 2>&1 < /dev/null &
+  sleep 2
+  if alive; then c_grn "✓ 已启动 v$(read_version "$(current_source)")（pid $(cat "$PID_FILE" 2>/dev/null)，supervisor $(cat "$SUP_PID_FILE" 2>/dev/null)）  日志：$LOG_FILE"
   else c_red "✗ 启动失败，看日志："; tail -n 20 "$LOG_FILE" 2>/dev/null; exit 1; fi
+}
+
+# supervisor 守护循环（内部命令，经 cmd_start 以 setsid 拉起，不对外暴露）：
+# 反复运行 bot；bot 退出后，见到 STOP_FLAG 则退出不重起（= 用户主动 stop），
+# 否则退避后重起（= OOM/崩溃/意外死）。supervisor 是极小 bash 进程，内存耗尽时
+# 内核倾向先杀重的 bot/claude 子进程而非它，从而守得住、把 bot 拉回来。
+cmd_supervise() {
+  local src bot="" rc=0
+  src="$(current_source)"
+  mkdir -p "$VAR_DIR"
+  echo $$ > "$SUP_PID_FILE"
+  # 记录本 supervisor 实际加载运行的代码版本：就地 pull 后磁盘 VERSION 会变、但运行进程仍是旧
+  # 代码，update 靠这个文件（而非磁盘）识别「运行进程滞后」并触发重启。
+  read_version "$src" > "$RUNNING_VER_FILE"
+  # 收到 stop 的 TERM/INT 时：置标记 + 杀掉当前 bot 后退出（不重起）
+  trap 'touch "$STOP_FLAG"; [[ -n "$bot" ]] && kill "$bot" 2>/dev/null; rm -f "$SUP_PID_FILE"; exit 0' TERM INT
+  local backoff=3
+  while true; do
+    COOLEST_HOME="$DATA_DIR" "$PYTHON" "$src/coolest_bot.py" >>"$LOG_FILE" 2>&1 < /dev/null &
+    bot=$!
+    echo "$bot" > "$PID_FILE"
+    echo "$(date '+%F %T') [supervisor] bot 启动 pid=$bot" >>"$LOG_FILE"
+    # 关键：bot 被 OOM/kill 后 wait 返回非 0（如 137）；脚本开头有 set -e，
+    # 必须用 `|| rc=$?` 兜住，否则 set -e 会把 supervisor 自己也带走、无法重起。
+    rc=0; wait "$bot" || rc=$?
+    rm -f "$PID_FILE"
+    if [[ -f "$STOP_FLAG" ]]; then
+      echo "$(date '+%F %T') [supervisor] 收到停止请求，退出（不重起）" >>"$LOG_FILE"
+      break
+    fi
+    echo "$(date '+%F %T') [supervisor] bot 退出 rc=$rc，${backoff}s 后重起" >>"$LOG_FILE"
+    sleep "$backoff" || true
+    if [[ -f "$STOP_FLAG" ]]; then
+      echo "$(date '+%F %T') [supervisor] 停止请求(退避后)，退出" >>"$LOG_FILE"
+      break
+    fi
+  done
+  rm -f "$SUP_PID_FILE"
 }
 
 # 开机自启专用：@reboot 触发时网络/DNS 常还没起，飞书 token 拉取会失败导致进程秒退。
@@ -136,23 +191,37 @@ cmd_boot_start() {
 }
 
 cmd_stop() {
+  touch "$STOP_FLAG"                 # 先立标记：即便 supervisor 正准备重起也会看到而退出
+  if ! alive; then c_ylw "未在运行"; rm -f "$PID_FILE" "$SUP_PID_FILE" "$STOP_FLAG"; return 0; fi
+  # 记下老 supervisor pid（后面要等它彻底消失，避免其 trap 异步污染紧随的 start）
+  local sp=""
+  supervisor_running && sp="$(cat "$SUP_PID_FILE" 2>/dev/null)" || true
+  # 停 supervisor（TERM 触发其 trap：杀当前 bot 后退出、不重起）
+  [[ -n "$sp" ]] && kill "$sp" 2>/dev/null || true
+  # 停 bot（pidfile + pgrep 兜底，防残留实例）
   local pids; pids="$(all_running_pids)"
-  if [[ -z "$pids" ]]; then c_ylw "未在运行"; rm -f "$PID_FILE"; return 0; fi
   # shellcheck disable=SC2086
-  kill $pids 2>/dev/null || true
-  for _ in 1 2 3 4 5 6; do is_running || break; sleep 0.5; done
+  [[ -n "$pids" ]] && kill $pids 2>/dev/null || true
+  for _ in 1 2 3 4 5 6; do alive || break; sleep 0.5; done
+  # 兜底强杀
+  [[ -n "$sp" ]] && kill -0 "$sp" 2>/dev/null && kill -9 "$sp" 2>/dev/null || true
   pids="$(all_running_pids)"
   # shellcheck disable=SC2086
   [[ -n "$pids" ]] && kill -9 $pids 2>/dev/null || true
-  rm -f "$PID_FILE"
+  # 关键：等老 supervisor 进程彻底退出（其 trap 的 touch STOP_FLAG / rm SUP_PID_FILE 已跑完）
+  # 再清状态文件；否则 restart 时这些异步写会污染新实例、导致 start 误判失败退出（restart bug）。
+  [[ -n "$sp" ]] && for _ in $(seq 20); do kill -0 "$sp" 2>/dev/null || break; sleep 0.1; done
+  rm -f "$PID_FILE" "$SUP_PID_FILE" "$STOP_FLAG"
   c_grn "✓ 已停止"
 }
 
 cmd_status() {
   if is_running; then
-    c_grn "● running v$(read_version "$(current_source)") (pid $(cat "$PID_FILE"))"
+    c_grn "● running v$(read_version "$(current_source)") (pid $(cat "$PID_FILE" 2>/dev/null), supervisor $(cat "$SUP_PID_FILE" 2>/dev/null))"
     c_grn "  code: $(current_source)"
     c_grn "  data: $DATA_DIR"
+  elif supervisor_running; then
+    c_ylw "◐ supervisor 守护中（bot 重起间隙，稍候自动拉起）"
   else
     c_ylw "○ stopped"
   fi
@@ -171,7 +240,7 @@ cmd_update() {
   done
   [[ $from_bot -eq 1 ]] && sleep 3   # 让 bot 的「正在更新…」回复先发出
 
-  local cur_src new_src repo cur_ver new_ver
+  local cur_src new_src repo new_ver run_ver
   cur_src="$(current_source)"
   new_src="$cur_src"
   [[ -n "$CANON_SRC" && -f "$CANON_SRC/VERSION" ]] && new_src="$CANON_SRC"   # 配了规范源则优先
@@ -184,17 +253,19 @@ cmd_update() {
     fi
   fi
 
-  cur_ver="$(read_version "$cur_src")"; cur_ver="${cur_ver:-0.0.0}"
+  # 用「运行进程实际加载的版本」run_ver 作比对基准（而非磁盘 cur_ver）：代码就地在仓库跑，
+  # git pull 已把磁盘 VERSION 更新到新版，但运行进程内存里仍是旧代码，只有 run_ver 能反映滞后。
+  run_ver="$(cat "$RUNNING_VER_FILE" 2>/dev/null || true)"; run_ver="${run_ver:-0.0.0}"
   new_ver="$(read_version "$new_src")"; new_ver="${new_ver:-0.0.0}"
 
-  if [[ "$new_src" != "$cur_src" ]] || ver_gt "$new_ver" "$cur_ver"; then
+  if [[ "$new_src" != "$cur_src" ]] || ver_gt "$new_ver" "$run_ver"; then
     set_source "$new_src"
-    c_grn "↑ 更新 v$cur_ver → v$new_ver（源：$new_src）"
-    if is_running; then cmd_stop; cmd_start; else cmd_start; fi
-    [[ $from_bot -eq 1 ]] && notify_owner "✅ coolest 已更新 **v$cur_ver → v$new_ver** 并重启。"
+    c_grn "↑ 更新 运行中 v$run_ver → v$new_ver（源：$new_src）"
+    if alive; then cmd_stop; cmd_start; else cmd_start; fi
+    [[ $from_bot -eq 1 ]] && notify_owner "✅ coolest 已更新 **v$run_ver → v$new_ver** 并重启。"
   else
-    c_grn "✓ 已是最新 v$cur_ver"
-    [[ $from_bot -eq 1 ]] && notify_owner "✓ coolest 已是最新 **v$cur_ver**，未改动。"
+    c_grn "✓ 已是最新 v$run_ver（运行中）"
+    [[ $from_bot -eq 1 ]] && notify_owner "✓ coolest 已是最新 **v$run_ver**，未改动。"
   fi
 }
 
@@ -283,6 +354,7 @@ usage() { sed -n '2,30p' "$SELF" | sed 's/^# \{0,1\}//'; }
 case "${1:-}" in
   install)            cmd_install ;;
   start)              cmd_start ;;
+  _supervise)         cmd_supervise ;;   # 内部：supervisor 守护循环（由 start 拉起）
   boot-start)         cmd_boot_start ;;
   stop)               cmd_stop ;;
   restart)            cmd_stop; cmd_start ;;

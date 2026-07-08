@@ -199,6 +199,69 @@ def send_feishu(markdown):
     )
 
 
+def _hl(v):
+    """卡片里高亮一个值：加粗 + 蓝色（飞书卡片无行内 code，用它做等效强调）。"""
+    return f'**<font color="blue">{v}</font>**'
+
+
+def send_card(title, body_md, template="blue", buttons=None):
+    """发飞书交互卡片（MR 动态用蓝卡 + 跳转按钮）。失败降级为纯文本，保证消息不丢。"""
+    uid = C.owner_open_id()
+    if not uid:
+        print("WARN: owner_open_id 未配置，跳过发送", file=sys.stderr)
+        return
+    # markdown 组件（非 div+lark_md）：飞书卡片里 <font> 上色写法要它才渲染。
+    elements = [{"tag": "markdown", "content": body_md}]
+    btns = [b for b in (buttons or []) if b and b[1]]
+    if btns:
+        elements.append(
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": t},
+                        "url": u,
+                        "type": "default",
+                    }
+                    for t, u in btns
+                ],
+            }
+        )
+    card = {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": template,
+        },
+        "elements": elements,
+    }
+    content = json.dumps(card, ensure_ascii=False)
+    key = hashlib.md5(f"{title}:{body_md}".encode("utf-8")).hexdigest()
+    r = subprocess.run(
+        [
+            "lark-cli",
+            "im",
+            "+messages-send",
+            "--as",
+            "bot",
+            "--user-id",
+            uid,
+            "--msg-type",
+            "interactive",
+            f"--content={content}",
+            f"--idempotency-key={key}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    print(f"[mr_monitor] card rc={r.returncode} key={key[:8]}", file=sys.stderr)
+    if r.returncode != 0:
+        print(f"[mr_monitor] card 降级纯文本: {r.stderr[:150]}", file=sys.stderr)
+        send_feishu(f"**{title}**\n\n{body_md}")
+
+
 def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE) as f:
@@ -247,28 +310,33 @@ def run_once() -> str:
             f"  !{s['iid']} {'[Draft] ' if s['draft'] else ''}{s['title'][:48]}"
             for s in cur_state.values()
         ]
-        msg = (
-            f"🛰️ **MR 监控已启动**（每 {interval_min} 分钟巡检一次）\n\n"
-            f"当前跟踪 {len(cur_state)} 个 open MR：\n"
+        body = (
+            f"每 {interval_min} 分钟巡检一次，当前跟踪 {len(cur_state)} 个 open MR：\n"
             + "\n".join(lines)
             + "\n\n有新评论 / pipeline 失败 / 冲突 / approve 变化 / 合并 时会第一时间通知你。"
         )
-        send_feishu(msg)
+        send_card("🛰️ MR 监控已启动", body, template="blue")
         save_state(cur_state)
         return f"首轮快照，跟踪 {len(cur_state)} 个 MR"
 
-    blocks = []
+    # 收集 (iid, 文本块)：iid 用于给卡片生成「打开 !iid」跳转按钮
+    changes = []
     for iid, cur in cur_state.items():
         prev = prev_state.get(iid)
         if prev is None:
-            blocks.append(f"🆕 **新 MR !{iid}** {cur['title'][:48]}\n  {_web_mr(iid)}")
+            changes.append(
+                (iid, f"🆕 新 MR {_hl('!' + iid)} {cur['title'][:48]}\n  {_web_mr(iid)}")
+            )
             continue
         lines = diff_mr(pid, prev, cur)
         if lines:
-            blocks.append(
-                f"🔔 **!{iid}** {cur['title'][:42]}\n"
-                + "\n".join(lines)
-                + f"\n  {_web_mr(iid)}"
+            changes.append(
+                (
+                    iid,
+                    f"🔔 {_hl('!' + iid)} {cur['title'][:42]}\n"
+                    + "\n".join(lines)
+                    + f"\n  {_web_mr(iid)}",
+                )
             )
 
     for iid, prev in prev_state.items():
@@ -278,12 +346,17 @@ def run_once() -> str:
             except Exception:
                 st = "unknown"
             tag = {"merged": "✅ 已合并", "closed": "🚫 已关闭"}.get(st, f"({st})")
-            blocks.append(f"{tag} **!{iid}** {prev['title'][:42]}\n  {_web_mr(iid)}")
+            changes.append(
+                (iid, f"{tag} {_hl('!' + iid)} {prev['title'][:42]}\n  {_web_mr(iid)}")
+            )
 
-    if blocks:
-        send_feishu("📣 **MR 动态**\n\n" + "\n\n".join(blocks))
+    if changes:
+        body = "\n\n".join(t for _, t in changes)
+        # 前 3 个变动 MR 给醒目跳转按钮（其余仍能点正文内嵌链接，不丢入口）
+        btns = [(f"打开 !{iid}", _web_mr(iid)) for iid, _ in changes[:3]]
+        send_card("📣 MR 动态", body, template="blue", buttons=btns)
         save_state(cur_state)
-        return f"发送 {len(blocks)} 条动态"
+        return f"发送 {len(changes)} 条动态"
     save_state(cur_state)
     return "无变化"
 
