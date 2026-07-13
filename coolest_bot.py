@@ -62,6 +62,7 @@ _ensure_node_on_path()
 # ─── 路径 / 运行态（全部在 BASE_DIR/var）──────────────────────
 C.ensure_var()
 SESSION_FILE = C.VAR_DIR / "session_id"
+SESSION_FILE_CODEX = C.VAR_DIR / "session_id_codex"
 PROJECT_FILE = C.VAR_DIR / "project_dir"
 MEMORY_FILE = C.VAR_DIR / "COOLEST_MEMORY.md"
 LOG_FILE = str(C.VAR_DIR / "coolest_bot.log")
@@ -307,8 +308,14 @@ _session_epoch = 0
 _epoch_lock = threading.Lock()
 
 
+def _session_file():
+    """当前引擎的 session 持久化文件（claude / codex 各存各的，互不串号）。"""
+    return SESSION_FILE_CODEX if _session_engine == "codex" else SESSION_FILE
+
+
 def load_cfg():
-    sid = SESSION_FILE.read_text().strip() if SESSION_FILE.exists() else ""
+    sf = _session_file()
+    sid = sf.read_text().strip() if sf.exists() else ""
     proj = PROJECT_FILE.read_text().strip() if PROJECT_FILE.exists() else DEFAULT_PROJ
     return sid, proj
 
@@ -323,12 +330,14 @@ def clear_session():
     with _epoch_lock:
         _session_epoch += 1
     C.ensure_var()
-    SESSION_FILE.write_text("")
-    log.warning("session cleared (epoch=%d)", _session_epoch)
+    _session_file().write_text("")
+    log.warning(
+        "session cleared (engine=%s, epoch=%d)", _session_engine, _session_epoch
+    )
 
 
 def save_session(sid: str, epoch: int = None):
-    """持久化 claude 返回的 session id 以链式累积上下文。
+    """持久化引擎返回的 session id 以链式累积上下文（按当前引擎分文件存）。
     epoch 不为 None 且与当前不一致时跳过（期间发生过 /new，不复活旧会话）。"""
     if not sid:
         return
@@ -340,7 +349,7 @@ def save_session(sid: str, epoch: int = None):
         )
         return
     C.ensure_var()
-    SESSION_FILE.write_text(sid)
+    _session_file().write_text(sid)
 
 
 def _parse_claude_json(raw: str):
@@ -349,6 +358,51 @@ def _parse_claude_json(raw: str):
         return (d.get("result") or "").strip(), d.get("session_id", "")
     except Exception:
         return raw, ""
+
+
+def _parse_codex_jsonl(raw: str):
+    """解析 `codex exec --json` 的 JSONL 事件流，返回 (回复文本, session/thread id)。
+
+    兼容两代事件 schema：
+    - 新版：{"type":"thread.started","thread_id":…} / {"type":"item.completed",
+      "item":{"type":"agent_message","text":…}}
+    - 旧版：{"msg":{"type":"session_configured","session_id":…}} /
+      {"msg":{"type":"agent_message","message":…}}
+    解析不出任何 agent_message 时回退原文（截尾），避免静默吞输出。"""
+    texts, sid, errors = [], "", []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        t = ev.get("type", "")
+        if t == "thread.started":
+            sid = ev.get("thread_id", "") or sid
+        elif t == "item.completed":
+            item = ev.get("item") or {}
+            if item.get("type") == "agent_message" and item.get("text"):
+                texts.append(item["text"])
+        elif t == "error":
+            m = ev.get("message") or ""
+            if m:
+                errors.append(m)
+        msg = ev.get("msg")
+        if isinstance(msg, dict):
+            mt = msg.get("type", "")
+            if mt == "session_configured":
+                sid = msg.get("session_id", "") or sid
+            elif mt == "agent_message" and msg.get("message"):
+                texts.append(msg["message"])
+            elif mt == "error" and msg.get("message"):
+                errors.append(msg["message"])
+    if texts:
+        return "\n\n".join(texts).strip(), sid
+    if errors:
+        return "⚠️ codex 报错：" + "；".join(errors)[:500], sid
+    return raw.strip()[-1500:], sid
 
 
 def _is_session_error(stderr: str) -> bool:
@@ -364,6 +418,10 @@ def _is_session_error(stderr: str) -> bool:
             "could not find session",
             "invalid session",
             "--resume",
+            # codex resume 失效的常见报错措辞
+            "thread not found",
+            "no thread",
+            "rollout",
         )
     )
 
@@ -453,6 +511,26 @@ def _resolve_timeout(items):
     return _TIMEOUT_DEFAULT
 
 
+# ─── Engine（claude / codex）────────────────────────────────
+ENGINES = ("claude", "codex")
+ENGINE_ALIASES = {
+    "claude": "claude",
+    "cc": "claude",
+    "claudecode": "claude",
+    "claude-code": "claude",
+    "codex": "codex",
+    "cx": "codex",
+    "openai": "codex",
+}
+
+
+def _resolve_engine(name: str) -> str:
+    return ENGINE_ALIASES.get(name.strip().lower(), "")
+
+
+DEFAULT_ENGINE = _resolve_engine(_BEH.get("engine", "claude")) or "claude"
+_session_engine = DEFAULT_ENGINE
+
 # ─── Model override ────────────────────────────────────────
 MODEL_ALIASES = {
     "opus": "claude-opus-4-8",
@@ -478,7 +556,10 @@ def _resolve_model(name: str) -> str:
 
 
 DEFAULT_MODEL = _resolve_model(_BEH.get("default_model", "sonnet"))
-_session_model = DEFAULT_MODEL
+# codex 默认不指定模型（用 codex 自己 ~/.codex/config.toml 的默认），除非 behavior.codex_model 配了
+DEFAULT_MODEL_CODEX = str(_BEH.get("codex_model", "") or "").strip()
+# 会话级模型按引擎分开存：/model 只改当前引擎的
+_session_models = {"claude": DEFAULT_MODEL, "codex": DEFAULT_MODEL_CODEX}
 
 # ─── Stop / cancel running task ────────────────────────────
 _current_proc = None
@@ -486,13 +567,35 @@ _proc_lock = threading.Lock()
 _stop_flag = threading.Event()
 
 
-def _run_claude(cmd: list, cwd: str, timeout):
-    """以 Popen 启动 claude 并登记到 _current_proc，使 /stop 能终止它。
+def _clean_claude_env() -> dict:
+    """给 spawn 的 claude 子进程用的干净环境：剥掉 Claude Code 注入的会话变量。
+
+    若 bot 本身是从某个 Claude Code 会话里启动的（如通过 claude 跑 coolestctl），
+    进程环境会带 CLAUDECODE=1 / CLAUDE_CODE_CHILD_SESSION=1 等。这些会被子进程继承，
+    让我们 spawn 的 `claude -p` 误判自己是嵌套/子会话，从而禁用 Bash 等工具（现象：
+    bot 里「bash 用不了」）。这里剥掉它们，让子 claude 当全新顶层会话跑。
+    保留 ANTHROPIC_* 等鉴权变量。"""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k != "CLAUDECODE"
+        and k != "CLAUDE_EFFORT"
+        and not k.startswith("CLAUDE_CODE_")
+    }
+
+
+def _run_agent(cmd: list, cwd: str, timeout):
+    """以 Popen 启动引擎子进程（claude / codex）并登记到 _current_proc，使 /stop 能终止它。
     返回 (returncode, stdout, stderr)；超时则先 kill 再抛 TimeoutExpired。
     timeout=None 表示不限时。"""
     global _current_proc
     proc = subprocess.Popen(
-        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        cmd,
+        cwd=cwd,
+        env=_clean_claude_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
     with _proc_lock:
         _current_proc = proc
@@ -511,7 +614,7 @@ def _run_claude(cmd: list, cwd: str, timeout):
 
 
 def stop_current_task() -> str:
-    """终止当前正在执行的 claude 子进程，并清空排队中的批次。"""
+    """终止当前正在执行的引擎子进程，并清空排队中的批次。"""
     cleared = 0
     while True:
         try:
@@ -543,56 +646,92 @@ def stop_current_task() -> str:
     return msg
 
 
-# ─── Claude call ───────────────────────────────────────────
-def call_claude(msg: str, fresh: bool = False, timeout=_TIMEOUT_DEFAULT) -> str:
-    """调用 Claude。fresh=True 跳过 --resume（一次性，无对话上下文）。
+# ─── Agent call（claude / codex 统一入口）───────────────────
+_MEM_PREAMBLE = "以下是你（coolest）跨会话的长期记忆，请始终据此理解与回答；" "如与本次对话内容冲突，以用户最新消息为准：\n"
+
+
+def _build_claude_cmd(msg: str, sid: str, use_resume: bool, mem: str) -> list:
+    cmd = [
+        "claude",
+        "-p",
+        "--dangerously-skip-permissions",
+        "--output-format",
+        "json",
+    ]
+    model = _session_models["claude"]
+    if model:
+        cmd += ["--model", model]
+    if mem:
+        cmd += ["--append-system-prompt", _MEM_PREAMBLE + mem]
+    if use_resume and sid:
+        cmd += ["--resume", sid]
+    cmd += ["--", msg]
+    return cmd
+
+
+def _build_codex_cmd(msg: str, sid: str, use_resume: bool, mem: str) -> list:
+    # codex 没有 --append-system-prompt，持久记忆以前导文本并入消息
+    if mem:
+        msg = _MEM_PREAMBLE + mem + "\n\n---\n\n" + msg
+    cmd = ["codex", "exec"]
+    if use_resume and sid:
+        cmd += ["resume", sid]
+    # --dangerously-bypass-approvals-and-sandbox 与 claude 的
+    # --dangerously-skip-permissions 同级：headless 无人审批，安全靠 allowed_senders 白名单
+    cmd += [
+        "--json",
+        "--skip-git-repo-check",
+        "--dangerously-bypass-approvals-and-sandbox",
+    ]
+    model = _session_models["codex"]
+    if model:
+        cmd += ["-m", model]
+    cmd += ["--", msg]
+    return cmd
+
+
+def call_agent(msg: str, fresh: bool = False, timeout=_TIMEOUT_DEFAULT) -> str:
+    """调当前引擎（claude / codex）。fresh=True 跳过 resume（一次性，无对话上下文）。
     持久记忆始终注入。timeout: 秒 | None（不限时）| _TIMEOUT_DEFAULT（会话级）。"""
+    engine = _session_engine
     sid, proj = load_cfg()
     use_resume = not fresh and bool(sid)
     mem = load_memory()
     _stop_flag.clear()
-    epoch = current_epoch()  # 记下起始 epoch；期间若 /new，则结束时不回写 session
+    epoch = current_epoch()  # 记下起始 epoch；期间若 /new 或 /engine，则结束时不回写 session
     if timeout is _TIMEOUT_DEFAULT:
         timeout = _session_timeout
 
     for attempt in range(2):
-        cmd = [
-            "claude",
-            "-p",
-            "--dangerously-skip-permissions",
-            "--output-format",
-            "json",
-        ]
-        if _session_model:
-            cmd += ["--model", _session_model]
-        if mem:
-            cmd += [
-                "--append-system-prompt",
-                "以下是你（coolest）跨会话的长期记忆，请始终据此理解与回答；" "如与本次对话内容冲突，以用户最新消息为准：\n" + mem,
-            ]
-        if use_resume and sid:
-            cmd += ["--resume", sid]
-        cmd += ["--", msg]
+        if engine == "codex":
+            cmd = _build_codex_cmd(msg, sid, use_resume, mem)
+        else:
+            cmd = _build_claude_cmd(msg, sid, use_resume, mem)
 
         log.info(
-            "claude attempt=%d resume=%s fresh=%s mem=%dB timeout=%s model=%s msg=%r",
+            "%s attempt=%d resume=%s fresh=%s mem=%dB timeout=%s model=%s msg=%r",
+            engine,
             attempt,
             use_resume,
             fresh,
             len(mem),
             _fmt_timeout(timeout),
-            _session_model or "default",
+            _session_models[engine] or "default",
             msg[:80],
         )
         try:
-            rc, stdout_raw, stderr_raw = _run_claude(cmd, proj, timeout)
+            rc, stdout_raw, stderr_raw = _run_agent(cmd, proj, timeout)
 
             if _stop_flag.is_set():
                 _stop_flag.clear()
-                log.info("claude run stopped by user (/stop)")
+                log.info("%s run stopped by user (/stop)", engine)
                 return "🛑 任务已被 /stop 停止。"
 
-            out, new_sid = _parse_claude_json(strip_ansi(stdout_raw).strip())
+            raw_out = strip_ansi(stdout_raw).strip()
+            if engine == "codex":
+                out, new_sid = _parse_codex_jsonl(raw_out)
+            else:
+                out, new_sid = _parse_claude_json(raw_out)
 
             if rc != 0 and not out:
                 stderr = strip_ansi(stderr_raw)
@@ -618,7 +757,8 @@ def call_claude(msg: str, fresh: bool = False, timeout=_TIMEOUT_DEFAULT) -> str:
                 save_session(new_sid, epoch=epoch)
 
             log.info(
-                "claude done: %d chars, sid=%s→%s",
+                "%s done: %d chars, sid=%s→%s",
+                engine,
                 len(out),
                 (sid or "-")[:8],
                 (new_sid or "-")[:8],
@@ -626,16 +766,23 @@ def call_claude(msg: str, fresh: bool = False, timeout=_TIMEOUT_DEFAULT) -> str:
             return out or "（无输出）"
 
         except subprocess.TimeoutExpired:
-            log.warning("claude timeout (%s)", _fmt_timeout(timeout))
+            log.warning("%s timeout (%s)", engine, _fmt_timeout(timeout))
             return (
                 f"（处理超时 {_fmt_timeout(timeout)}）可重试，或用 `/timeout <秒>`/`/timeout off` "
                 "调整本会话上限，或单条加前缀 `!t<秒>`（如 `!t600 …`）。"
             )
+        except FileNotFoundError:
+            log.error("%s binary not found", engine)
+            return f"❌ 找不到 `{engine}` 可执行文件。" + (
+                "先 `npm install -g @openai/codex` 并登录，或 `/engine claude` 切回。"
+                if engine == "codex"
+                else "请检查 claude 安装。"
+            )
         except Exception as e:
-            log.error("claude exc: %s", e)
+            log.error("%s exc: %s", engine, e)
             return f"（内部错误：{e}）"
 
-    return "（多次尝试均失败，请检查 claude 状态）"
+    return f"（多次尝试均失败，请检查 {engine} 状态）"
 
 
 # ─── Image / file support ──────────────────────────────────
@@ -802,7 +949,8 @@ _HELP = (
     "- `/timeout <秒|off|reset>` — 改本会话超时\n"
     "- `/heartbeat <秒|off|reset>` — 改/关进度提醒（长任务震动太频可关）\n"
     "- `/config` 查看全部 · `/config <键>` 查看 · `/config <键> <值>` 改（持久，重启保留）\n"
-    "- `/model <opus|sonnet|haiku|fable|reset>` — 改本会话模型\n"
+    "- `/engine <claude|codex>` — 一键切换对话引擎（上下文/模型按引擎独立保存）\n"
+    "- `/model <opus|sonnet|haiku|fable|reset>` — 改当前引擎的本会话模型（codex 下原样传 model id）\n"
     "- `/new` — 清空会话，下一条起全新对话（持久记忆保留）\n"
     "- `/stop` — 立即停止正在执行的任务（即使没超时/没完成），并清空排队\n\n"
     "**持久记忆（跨会话）**\n"
@@ -1090,6 +1238,7 @@ def _build_commands() -> dict:
     reg(("remind", "提醒我", "remindme", "闹钟"), cmd_remind)
     reg(("config", "配置", "cfg"), cmd_config)
     reg(("model", "模型", "m"), cmd_model)
+    reg(("engine", "引擎", "eng"), cmd_engine)
     reg(("help", "帮助", "h", "?"), lambda a: _HELP)
     return table
 
@@ -1170,15 +1319,19 @@ def cmd_heartbeat(args: str = "") -> str:
 def _refresh_behavior_runtime():
     """从 config 重新加载 behavior 到运行期（/config set|reload 后调用），
     使持久改动立即生效（同时重置会话级临时设置为新的默认值）。"""
-    global TIMEOUT, DEFAULT_MODEL, DEFAULT_HEARTBEAT
-    global _session_timeout, _session_model, _session_heartbeat
+    global TIMEOUT, DEFAULT_MODEL, DEFAULT_MODEL_CODEX, DEFAULT_HEARTBEAT, DEFAULT_ENGINE
+    global _session_timeout, _session_heartbeat, _session_engine
     beh = C.behavior()
     TIMEOUT = int(beh.get("timeout", 300))
     DEFAULT_MODEL = _resolve_model(beh.get("default_model", "sonnet"))
+    DEFAULT_MODEL_CODEX = str(beh.get("codex_model", "") or "").strip()
     DEFAULT_HEARTBEAT = int(beh.get("heartbeat", 0))
+    DEFAULT_ENGINE = _resolve_engine(beh.get("engine", "claude")) or "claude"
     _session_timeout = TIMEOUT
-    _session_model = DEFAULT_MODEL
+    _session_models["claude"] = DEFAULT_MODEL
+    _session_models["codex"] = DEFAULT_MODEL_CODEX
     _session_heartbeat = DEFAULT_HEARTBEAT
+    _session_engine = DEFAULT_ENGINE
 
 
 def _coerce(s: str):
@@ -1214,6 +1367,9 @@ _CONFIG_KEY_ALIASES = {
     "超时": "behavior.timeout",
     "model": "behavior.default_model",
     "模型": "behavior.default_model",
+    "engine": "behavior.engine",
+    "引擎": "behavior.engine",
+    "codex_model": "behavior.codex_model",
     "owner": "owner_open_id",
     "机主": "owner_open_id",
 }
@@ -1277,25 +1433,69 @@ def cmd_config(args: str = "") -> str:
 
 
 def cmd_model(args: str) -> str:
-    global _session_model
+    engine = _session_engine
     a = args.strip()
     al = a.lower()
-    aliases = "、".join(f"`{k}`→{v}" for k, v in MODEL_ALIASES.items())
+    cur = _session_models[engine] or "（引擎默认）"
+    default = DEFAULT_MODEL if engine == "claude" else (DEFAULT_MODEL_CODEX or "引擎默认")
     if not a:
+        tip = (
+            "- `/model <名字>` 切换（别名："
+            + "、".join(f"`{k}`→{v}" for k, v in MODEL_ALIASES.items())
+            + "）\n"
+            if engine == "claude"
+            else "- `/model <model id>` 切换（如 `gpt-5.2`；无别名，原样传给 codex）\n"
+        )
         return (
-            f"🧠 当前模型：**{_session_model}**（默认 {DEFAULT_MODEL}）\n"
-            f"- `/model <名字>` 切换（别名：{aliases}）\n- `/model reset` 恢复默认\n"
-            "_会话级，下一条消息起生效；重启复位。_"
+            f"🧠 当前引擎 **{engine}** 模型：**{cur}**（默认 {default}）\n"
+            + tip
+            + "- `/model reset` 恢复默认\n_会话级，只改当前引擎，下一条消息起生效；重启复位。_"
         )
     if al in ("reset", "default", "off", "默认", "恢复", "取消"):
-        _session_model = DEFAULT_MODEL
-        return f"🧠 已恢复默认模型 **{DEFAULT_MODEL}**。"
-    resolved = _resolve_model(a)
-    _session_model = resolved
+        _session_models[engine] = (
+            DEFAULT_MODEL if engine == "claude" else DEFAULT_MODEL_CODEX
+        )
+        return f"🧠 已恢复 {engine} 默认模型 **{_session_models[engine] or '（引擎默认）'}**。"
+    resolved = _resolve_model(a) if engine == "claude" else a
+    _session_models[engine] = resolved
     note = f"（别名 {a} → {resolved}）" if resolved != a else ""
     return (
-        f"🧠 本会话模型已设为 **{resolved}**{note}，下一条消息起生效。\n"
-        "⚠️ 若为无效 model id，claude 调用会报错，用 `/model reset` 撤销。"
+        f"🧠 本会话 {engine} 模型已设为 **{resolved}**{note}，下一条消息起生效。\n"
+        f"⚠️ 若为无效 model id，{engine} 调用会报错，用 `/model reset` 撤销。"
+    )
+
+
+def cmd_engine(args: str) -> str:
+    """一键切换对话引擎：/engine claude | codex。会话/模型按引擎分开保存。"""
+    global _session_engine, _session_epoch
+    a = args.strip().lower()
+    codex_ok = bool(shutil.which("codex"))
+    if not a or a in ("show", "查看", "status"):
+        return (
+            f"🚂 当前引擎：**{_session_engine}**（默认 {DEFAULT_ENGINE}）\n"
+            f"- claude：{'✅ 可用' if shutil.which('claude') else '❌ 未安装'}\n"
+            f"- codex：{'✅ 可用' if codex_ok else '❌ 未安装（npm install -g @openai/codex 并登录）'}\n"
+            "- `/engine claude` / `/engine codex` 切换（各自的对话上下文、模型独立保存）\n"
+            "- 持久改默认：`/config behavior.engine codex`\n"
+            "_会话级切换重启复位；切换不清对话，切回可续聊。_"
+        )
+    target = _resolve_engine(a)
+    if not target:
+        return f"❌ 未知引擎 `{a}`。可选：`claude`、`codex`。"
+    if target == _session_engine:
+        return f"🚂 已经在用 **{target}**。"
+    if target == "codex" and not codex_ok:
+        return "❌ codex CLI 未安装：`npm install -g @openai/codex`，装好并 `codex login` 后再切。"
+    with _epoch_lock:
+        _session_epoch += 1  # 在途调用结束后不回写 session，避免串到新引擎的文件
+    _session_engine = target
+    sf = _session_file()
+    resumed = (
+        "将续上该引擎此前的对话" if (sf.exists() and sf.read_text().strip()) else "该引擎暂无历史对话，将开新会话"
+    )
+    return (
+        f"🚂 引擎已切换为 **{target}**，下一条消息起生效（{resumed}）。\n"
+        f"模型：{_session_models[target] or '（引擎默认）'}，可用 `/model` 调整。"
     )
 
 
@@ -1311,8 +1511,8 @@ def process_batch(sender: str, items: list) -> str:
             if not path:
                 return "（图片下载失败）"
             prompt = f"用户发来了一张图片，已保存到 {path}。" "请用 Read 工具读取并分析这张图片，描述你看到的内容。"
-            return call_claude(prompt, fresh=fresh, timeout=to)
-        return call_claude(item["content"], fresh=fresh, timeout=to)
+            return call_agent(prompt, fresh=fresh, timeout=to)
+        return call_agent(item["content"], fresh=fresh, timeout=to)
 
     parts = []
     for i, item in enumerate(items, 1):
@@ -1331,7 +1531,7 @@ def process_batch(sender: str, items: list) -> str:
     log.info(
         "batch %d msgs → combined %d chars, fresh=%s", len(items), len(combined), fresh
     )
-    return call_claude(combined, fresh=fresh, timeout=to)
+    return call_agent(combined, fresh=fresh, timeout=to)
 
 
 # ─── Per-sender batch buffer ────────────────────────────────
@@ -1771,11 +1971,12 @@ def main():
             C.CONFIG_FILE,
         )
     log.info(
-        "coolest_bot start v%s (code=%s, data=%s, model=%s, timeout=%s)",
+        "coolest_bot start v%s (code=%s, data=%s, engine=%s, model=%s, timeout=%s)",
         C.version(),
         C.CODE_DIR,
         C.DATA_DIR,
-        _session_model,
+        _session_engine,
+        _session_models[_session_engine] or "default",
         _fmt_timeout(_session_timeout),
     )
 

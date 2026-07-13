@@ -104,6 +104,9 @@ $EDITOR ~/coolest-bot/config.json
 - 对话：普通消息默认保留上下文；`!! <消息>` 不带上下文；`!t<秒>`/`!toff` 临时改超时
 - `/stop` 立即停止正在执行的任务（即使没超时/没完成）并清空排队
 - `/new` 重置会话；`/timeout`、`/heartbeat`（关/调进度提醒）、`/model`；`/remember`、`/forget`、`/memory`
+- `/engine <claude|codex>` 一键切换对话引擎（会话级；上下文、模型按引擎独立保存，切回可续聊）。
+  codex 引擎需先 `npm install -g @openai/codex` 并 `codex login`；持久默认用 `/config behavior.engine codex`，
+  codex 模型用 `/config behavior.codex_model <id>`（空=用 codex 自己的默认）。
 - `/version` 看版本；`/update` 在当前仓库（或 `COOLEST_CANON_SRC`）找更新版本，有就更新重启
 - `/build`、`/mrs`、`/weather`、`/cd`、`/tasks`、`/help`
 - `/tmux`（需 `/config tmux_send on`）：`/tmux` 列窗口 · `/tmux <目标> <命令>` 发命令并回显 · `/tmux cap <目标> [n]` 只看屏幕

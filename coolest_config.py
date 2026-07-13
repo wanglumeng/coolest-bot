@@ -75,9 +75,11 @@ DEFAULTS = {
         "status_tsv": "",
     },
     "behavior": {
-        "default_model": "sonnet",  # opus|sonnet|haiku|fable 或完整 model id
-        "timeout": 300,  # claude 调用默认超时（秒）
-        "project_dir": "~",  # claude 的默认工作目录（/cd 可改，存 var/project_dir）
+        "engine": "claude",  # 对话引擎：claude|codex（/engine 可会话级切换）
+        "default_model": "sonnet",  # claude 引擎模型：opus|sonnet|haiku|fable 或完整 model id
+        "codex_model": "",  # codex 引擎模型；空=用 codex 自己的默认（~/.codex/config.toml）
+        "timeout": 300,  # 引擎调用默认超时（秒）
+        "project_dir": "~",  # 引擎的默认工作目录（/cd 可改，存 var/project_dir）
         "heartbeat": 0,  # 长任务进度提醒间隔（秒）；0=关闭（默认）。/heartbeat 可临时开
     },
     "modules": {
