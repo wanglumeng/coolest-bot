@@ -107,6 +107,170 @@ def latest_user_notes(pid, iid, limit=5):
     return out
 
 
+def commit_count(pid, iid) -> int:
+    """MR 的 commit 数。用 per_page=1 拿 X-Total 头，别把上百个 commit 全拉回来。"""
+    tok = C.gitlab_token()
+    url = f"{_api_base()}/projects/{pid}/merge_requests/{iid}/commits?per_page=1"
+    try:
+        req = urllib.request.Request(url, headers={"PRIVATE-TOKEN": tok})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            total = r.headers.get("X-Total")
+            if total is not None:
+                return int(total)
+            return len(json.loads(r.read().decode()))
+    except Exception:
+        return 0
+
+
+def unresolved_threads(pid, iid) -> dict:
+    """未收口（未 resolved）的讨论串。
+
+    别用 MR detail 的 user_notes_count —— 那是评论总数（含已解决、含自己发的），
+    回答不了「还剩几条要我处理」。只有 discussions 接口带 resolvable/resolved。
+
+    返回 {"total": N, "by_others": M, "who": [...]}：by_others = 别人挑起且未收口的，
+    才是真正欠你处理的部分（你自己发的未收口串不该催你）。
+    """
+    me = int(_gl().get("author_id", 0) or 0)
+    out = {"total": 0, "by_others": 0, "who": []}
+    try:
+        ds = api(f"projects/{pid}/merge_requests/{iid}/discussions", {"per_page": 100})
+    except Exception:
+        return out
+    who = []
+    for d in ds:
+        pending = [
+            n
+            for n in (d.get("notes") or [])
+            if n.get("resolvable") and not n.get("resolved") and not n.get("system")
+        ]
+        if not pending:
+            continue
+        out["total"] += 1
+        author = pending[0].get("author") or {}
+        if int(author.get("id") or 0) != me:
+            out["by_others"] += 1
+            name = author.get("name") or author.get("username") or "?"
+            if name not in who:
+                who.append(name)
+    out["who"] = who[:3]
+    return out
+
+
+# 按「改动落在哪」判 MR 类别 —— 标题前缀是手写的，同一类能写出 hmi / hmi-CustomerA /
+# proto / hmi-bot 好几种，不可靠；路径才是硬证据。
+# 用前缀匹配而非关键词：例如 experimental/users/<user>/hmi-bot 含 "hmi" 却是 AI 类，
+# 关键词匹配会判错。
+_CAT_RULES = (
+    (
+        "AI",
+        (
+            "skills/",
+            ".cursor/skills/",
+            ".claude/",
+            "docs/agents/",
+            "experimental/users/",
+        ),
+    ),
+    ("HMI", ("src/hmi/", "src/proto/hmi/", "src/data_forwarding/")),
+)
+_PATHS_CACHE = {}  # (iid, sha) → 类别；路径只随 sha 变，缓存掉可省一次接口/轮
+
+
+def mr_paths(pid, iid, limit=30) -> list:
+    """MR 改动的文件路径。GitLab 没有「只要路径」的接口，diffs 会带上 patch 正文，
+    故限 per_page —— 判类别用不着看全量。"""
+    try:
+        d = api(f"projects/{pid}/merge_requests/{iid}/diffs", {"per_page": limit})
+    except Exception:
+        return []
+    return [x.get("new_path") or x.get("old_path") or "" for x in d]
+
+
+def classify_mr(pid, iid, sha=None) -> str:
+    """→ "HMI" / "AI" / ""（判不出）。
+
+    按命中文件数投票，不是命中即判：!<MR_ID> 那种迁 proto 的会顺带改一个 skills/ 下的
+    脚本，命中即判会把 87 个 HMI 文件的 MR 判成 AI。
+    """
+    key = (iid, sha)
+    if sha and key in _PATHS_CACHE:
+        return _PATHS_CACHE[key]
+    score = {}
+    for p in mr_paths(pid, iid):
+        for cat, prefixes in _CAT_RULES:
+            if any(p.startswith(x) for x in prefixes):
+                score[cat] = score.get(cat, 0) + 1
+                break
+    cat = max(score, key=score.get) if score else ""
+    if sha:
+        _PATHS_CACHE[key] = cat
+    return cat
+
+
+def panel_snapshot(pid, iid) -> dict:
+    """面板用的单条 MR 状态。比 snapshot() 多 commit 数 / 未收口讨论 / approve 缺口，
+    这些要额外接口（每条 MR 4 次调用），故与 snapshot()（推送用，走轻量 diff）分开。
+
+    必须走单条详情接口：列表接口（get_open_mrs）不返回 head_pipeline / has_conflicts
+    / diverged_commits_count，拿列表对象直接填会得到一片空值。
+    diverged_commits_count 还要显式带 include_diverged_commits_count 才给。
+    """
+    d = api(
+        f"projects/{pid}/merge_requests/{iid}",
+        {"include_diverged_commits_count": "true"},
+    )
+    hp = d.get("head_pipeline") or {}
+    appr = {}
+    try:
+        appr = api(f"projects/{pid}/merge_requests/{iid}/approvals") or {}
+    except Exception:
+        pass
+    return {
+        "iid": iid,
+        "title": d.get("title", ""),
+        # 用 _web_mr（按配置的 host 拼，= gitlab-ro）而不是接口回的 web_url：
+        # web_url 永远是写实例 gitlab-cn，贴给人看要 ro。
+        "url": _web_mr(iid),
+        "cat": classify_mr(pid, iid, d.get("sha")),
+        "labels": d.get("labels") or [],
+        # 挂没挂 merge queue bot：assignee 含 uid 78 或带 ai-mergebot-enable 标签。
+        # 只读上报，本模块从不代加 —— 加 bot 是合入授权，得机主自己来。
+        "marge_bot": bool(
+            any(int(a.get("id") or 0) == 78 for a in d.get("assignees") or [])
+            or "ai-mergebot-enable" in (d.get("labels") or [])
+        ),
+        "draft": bool(d.get("draft") or d.get("work_in_progress")),
+        "commits": commit_count(pid, iid),
+        "threads": unresolved_threads(pid, iid),
+        "pipeline_status": hp.get("status"),
+        "has_conflicts": bool(d.get("has_conflicts")),
+        "merge_status": d.get("detailed_merge_status"),
+        "approvals_left": appr.get("approvals_left"),
+        "approved_by": [
+            (u.get("user") or {}).get("name", "?") for u in appr.get("approved_by", [])
+        ],
+        "behind": d.get("diverged_commits_count"),
+        "updated_at": d.get("updated_at"),
+        "target": d.get("target_branch"),
+    }
+
+
+def panel_snapshots() -> list:
+    """名下全部 open MR 的面板状态。列表接口一次拿全，再逐条补细节。"""
+    author = int(_gl().get("author_id", 0) or 0)
+    if not author:
+        return []
+    pid = _gl().get("project_id", 4)
+    out = []
+    for m in get_open_mrs(author):
+        try:
+            out.append(panel_snapshot(m.get("project_id", pid), m["iid"]))
+        except Exception:
+            continue
+    return out
+
+
 def snapshot(pid, iid):
     d = mr_detail(pid, iid)
     hp = d.get("head_pipeline") or {}

@@ -60,7 +60,7 @@ DEFAULTS = {
     "owner_open_id": "",  # 机主 open_id：主动消息（心跳/任务完成/早报）发给谁
     "bot_open_id": "",  # bot 自身 open_id：群聊 @ 判断；留空则启动探测
     # 允许触发 bot 的发送方白名单（open_id）。owner 始终允许；非白名单消息一律忽略。
-    # 安全关键：bot 用 --dangerously-skip-permissions 跑 claude，必须限制可触发者。
+    # 安全关键：Claude 无审批运行，Codex 也能在 workspace 内自动执行，必须限制可触发者。
     "allowed_senders": [],
     "gitlab": {
         "author_id": 0,  # /mrs、mr_monitor、早报 查谁的 MR；0 = 关闭相关功能
@@ -81,6 +81,10 @@ DEFAULTS = {
         "timeout": 300,  # 引擎调用默认超时（秒）
         "project_dir": "~",  # 引擎的默认工作目录（/cd 可改，存 var/project_dir）
         "heartbeat": 0,  # 长任务进度提醒间隔（秒）；0=关闭（默认）。/heartbeat 可临时开
+        # fd 软限的目标下界：只在系统软限低于它时抬高，绝不下调。
+        # 内存总量不在这里限（RLIMIT_AS 限不住多进程且会破坏构建），走 cgroup / earlyoom。
+        "agent_nofile": 4096,
+        "agent_nice": 5,  # 降低 bot/agent CPU 调度优先级，避免挤占交互任务
     },
     "modules": {
         "startup_greeting": {
@@ -101,15 +105,34 @@ DEFAULTS = {
             "show_docs_sync": False,
             "docs_sync_status": "~/docs/logs/sync_docs_daily.status.json",
         },
-        "tmux_monitor": {  # tmux 里的 claude 任务跑完（>阈值）推送
+        "tmux_monitor": {  # tmux 里的 claude 任务跑完（>阈值）→ 刷新面板卡片
             "enabled": False,  # 需挂 claude hook，见 README；默认关、零侵入
             "threshold": 60,
             "events_dir": "/tmp/coolest-events",
             "start_dir": "/tmp/coolest-tmux_monitor",
+            # panel（默认）= 一张常驻卡原地刷新、每个窗口一行、完事亮 🔔 灯，全程不推送；
+            # message = 旧的逐条推送（每完成一个窗口震一次，任务一多就吵到没法用）；both = 都要。
+            "mode": "panel",
+            "panel_refresh": 15,  # 定时重绘间隔（秒）：让「已跑时长」和灯的状态跟着动
+            "panel_pin": True,  # 首次发出后置顶（当「底栏」用，免得被新消息挤走）
         },
         "mr_monitor": {  # 巡检名下 open MR 的风吹草动
             "enabled": False,
             "interval": 300,
+        },
+        "waiting_notify": {  # claude 卡住等你（授权框 / 空闲满阈值）→ 真推送
+            # 与 tmux_monitor 相反：完成只刷面板（不打扰），等你回复是卡死不动，该打扰。
+            # 需挂 Notification hook：coolestctl enable-waiting-notify
+            "enabled": False,
+            # 同一 pane 的推送冷却秒数。注册 hook 时注入成 env（hook 侧读），
+            # 改了要重新 enable-waiting-notify 才会生效。
+            "cooldown": 60,
+        },
+        "mr_panel": {  # 名下 open MR 现状 → 一张常驻卡原地刷新（不推送）
+            # 与 mr_monitor 分工：那个推「变化」，这个显示「现状」。
+            "enabled": False,  # 每轮每条 MR 4 次 API 调用，默认关
+            "interval": 180,
+            "pin": True,
         },
         "tmux_send": {  # /tmux：向 tmux 窗口/pane 注入命令（=远程执行，默认关）
             "enabled": False,

@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+
+"""Notification hook — claude 卡住等你时（弹授权框 / 空闲满阈值）丢一个 waiting 事件。
+
+和 task_done 的分工是刻意的：任务跑完只刷面板（不打扰，见 coolest_bot 面板注释），
+而「在等你回复」是卡住不动、你不理它就永远不动，属于该打扰的那一类 → watcher 走真推送。
+
+claude 2.1.x 的 Notification payload：
+  {hook_event_name, message, title, notification_type, session_id, cwd}
+notification_type（同时也是 settings 里的 matcher）：
+  permission_prompt  弹授权框，立即触发
+  idle_prompt        等你输入满 messageIdleNotifThresholdMs（默认 60s，settings 可调）
+注意 AskUserQuestion（选择题）不单独发通知，只能靠 idle_prompt 兜底。
+
+快且离线（hook 会阻塞 claude）：只做本地文件 IO + 一次 tmux display-message，
+发送交给 coolest 进程。
+
+环境变量（install 注册 hook 时设置，均有默认）：
+  COOLEST_EVENTS_DIR        事件目录（默认 /tmp/coolest-events，与 task_done 同一条流水线）
+  COOLEST_WAITING_DIR       去重打点目录（默认 /tmp/coolest-waiting）
+  COOLEST_WAITING_COOLDOWN  同一 pane 的冷却秒数（默认 60）
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+EVENTS_DIR = os.environ.get("COOLEST_EVENTS_DIR", "/tmp/coolest-events")
+WAIT_DIR = os.environ.get("COOLEST_WAITING_DIR", "/tmp/coolest-waiting")
+COOLDOWN = int(os.environ.get("COOLEST_WAITING_COOLDOWN", "60"))
+
+# 只管 tmux 里的 claude；coolest 自己的 headless `claude -p` 无 TMUX_PANE，
+# 否则 bot 调用 API 时的通知会绕回来推给自己。
+pane = os.environ.get("TMUX_PANE")
+if not pane:
+    sys.exit(0)
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+
+ntype = d.get("notification_type") or ""
+msg = (d.get("message") or "").strip().replace("\n", " ")[:120]
+sid = d.get("session_id") or ""
+
+# 去重：同一 pane 冷却期内只推一条。idle_prompt 是「等你输入满 N 秒」的周期性判定，
+# 不挡的话你离开一会儿就是一串重复推送（真震到没法用）。
+key = re.sub(r"[^A-Za-z0-9]", "_", pane)
+mark = os.path.join(WAIT_DIR, f"{key}.last")
+now = int(time.time())
+try:
+    if now - int(os.path.getmtime(mark)) < COOLDOWN:
+        sys.exit(0)
+except Exception:
+    pass  # 没打过点 = 没冷却，照推
+os.makedirs(WAIT_DIR, exist_ok=True)
+try:
+    with open(mark, "w") as f:
+        f.write(str(now))
+except Exception:
+    pass
+
+try:
+    win = (
+        subprocess.run(
+            ["tmux", "display-message", "-p", "-t", pane, "#S:#I:#W"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip()
+        or pane
+    )
+except Exception:
+    win = pane
+
+os.makedirs(EVENTS_DIR, exist_ok=True)
+evt = {
+    # kind 是新增的：老事件（task_done 发的）没有这个字段，watcher 按缺省=done 处理。
+    "kind": "waiting",
+    "win": win,
+    "pane": pane,
+    "ntype": ntype,
+    "message": msg,
+    "session": sid,
+    "ts": now,
+}
+path = os.path.join(EVENTS_DIR, f"{int(time.time() * 1000)}-{sid[:8]}-wait.json")
+try:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(evt, f, ensure_ascii=False)
+    os.replace(tmp, path)
+except Exception:
+    pass
+sys.exit(0)

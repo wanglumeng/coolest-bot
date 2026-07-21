@@ -21,7 +21,9 @@
     "codex_model": "",
     "timeout": 300,
     "project_dir": "~",
-    "heartbeat": 0
+    "heartbeat": 0,
+    "agent_nofile": 4096,
+    "agent_nice": 5
   },
 
   "modules": {

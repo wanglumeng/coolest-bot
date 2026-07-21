@@ -34,9 +34,12 @@ if not sid or not os.path.exists(start_path):
     sys.exit(0)
 try:
     with open(start_path) as f:
-        raw = f.read().split("\t", 1)
+        # 新格式 `ts \t pane \t first`（pane 是 task_start 新增的）；老格式 `ts \t first`。
+        # 按最大列数切、取末列当首句 —— 早先这里写死 split("\t", 1)，新格式下 pane 会被
+        # 粘进首句里（`%8\t解决冲突…`），面板上直接显示出一个 pane id，很难看且没意义。
+        raw = f.read().split("\t")
     start = int(raw[0])
-    first = raw[1] if len(raw) > 1 else ""
+    first = raw[-1] if len(raw) > 1 else ""
 except Exception:
     sys.exit(0)
 try:
@@ -64,6 +67,9 @@ except Exception:
 os.makedirs(EVENTS_DIR, exist_ok=True)
 evt = {
     "win": win,
+    # pane 是面板的真实主键：一个窗口里可以开多个 claude pane，只按 win（#S:#I:#W）认，
+    # 两个 pane 会撞成同一行、亮灯还会互相覆盖。win 仅用于展示。
+    "pane": pane,
     "elapsed": elapsed,
     "first": first,
     "session": sid,
