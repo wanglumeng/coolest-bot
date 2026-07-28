@@ -30,6 +30,27 @@ class CodexEngineTest(unittest.TestCase):
     def setUpClass(cls):
         cls.bot = load_bot()
 
+    def test_timeout_defaults_to_unlimited(self):
+        self.assertIsNone(self.bot.TIMEOUT)
+        self.assertIsNone(self.bot._session_timeout)
+        self.assertIn("默认 不限时", self.bot.cmd_timeout(""))
+
+    def test_timeout_config_accepts_off_and_numeric_values(self):
+        for value in (None, False, 0, "0", "off", "none"):
+            with self.subTest(value=value):
+                self.assertIsNone(self.bot._parse_timeout_config(value))
+        self.assertEqual(self.bot._parse_timeout_config(300), 300)
+        self.assertEqual(self.bot._parse_timeout_config("45"), 45)
+
+    def test_timeout_reset_reports_unlimited_default(self):
+        previous = self.bot._session_timeout
+        try:
+            self.bot._session_timeout = 30
+            self.assertEqual(self.bot.cmd_timeout("reset"), "⏱ 已恢复默认超时：不限时。")
+            self.assertIsNone(self.bot._session_timeout)
+        finally:
+            self.bot._session_timeout = previous
+
     def test_build_codex_command_uses_workspace_sandbox(self):
         cmd = self.bot._build_codex_cmd("hello", "", False, "")
         self.assertEqual(cmd[:2], ["codex", "exec"])
@@ -131,6 +152,26 @@ nofile={target}
             self.bot._session_engine = previous_engine
             self.bot._session_models["codex"] = previous_model
             self.bot.DEFAULT_MODEL_CODEX = previous_default
+
+    def test_codex_model_aliases(self):
+        self.assertEqual(self.bot._resolve_codex_model("sol"), "gpt-5.6-sol")
+        self.assertEqual(self.bot._resolve_codex_model("Terra"), "gpt-5.6-terra")
+        self.assertEqual(self.bot._resolve_codex_model("luna"), "gpt-5.6-luna")
+        self.assertEqual(self.bot._resolve_codex_model("custom-model"), "custom-model")
+
+    def test_codex_model_command_resolves_alias_for_next_exec(self):
+        previous_engine = self.bot._session_engine
+        previous_model = self.bot._session_models["codex"]
+        self.bot._session_engine = "codex"
+        try:
+            result = self.bot.cmd_model("terra")
+            self.assertIn("gpt-5.6-terra", result)
+            cmd = self.bot._build_codex_cmd("hello", "", False, "")
+            self.assertIn("-m", cmd)
+            self.assertEqual(cmd[cmd.index("-m") + 1], "gpt-5.6-terra")
+        finally:
+            self.bot._session_engine = previous_engine
+            self.bot._session_models["codex"] = previous_model
 
     def test_codex_jsonl_parser(self):
         raw = "\n".join(

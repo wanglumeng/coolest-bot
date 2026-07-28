@@ -304,6 +304,7 @@ import json, os, sys
 action, src_dir, settings_path, start_dir, events_dir, threshold = sys.argv[1:7]
 ts = os.path.join(src_dir, "hooks", "task_start.py")
 td = os.path.join(src_dir, "hooks", "task_done.py")
+tw = os.path.join(src_dir, "hooks", "task_waiting.py")
 # 注入 hook 实际读取的 env：起始/事件目录 + 阈值
 _env = f"COOLEST_TMUXMON_DIR={start_dir} COOLEST_EVENTS_DIR={events_dir} COOLEST_TMUXMON_THRESHOLD={threshold}"
 cmd_start = f"{_env} python3 {ts}"
@@ -331,8 +332,14 @@ def remove(e, needle):
 if action == "enable":
     add("UserPromptSubmit", cmd_start); add("Stop", cmd_done); print("registered")
 else:
-    # 按本源的完整 hook 路径精确匹配，避免误删别的安装/旧版指向其它目录的同名 hook
-    remove("UserPromptSubmit", ts)
+    # 共享 task_start 的所有权按实际已安装 hook 判断，不能看持久化 config：两个 disable
+    # 连续执行或 uninstall 时，config 还没改，按 config 会导致双方互相保留、最终残留。
+    waiting_installed = any(
+        tw in h.get("command", "") for g in entries("Notification")
+        for h in g.get("hooks", [])
+    )
+    if not waiting_installed:
+        remove("UserPromptSubmit", ts)
     remove("Stop", td)
     print("removed")
 with open(settings_path, "w") as f:
@@ -350,20 +357,32 @@ cmd_disable_tmux_monitor() { tmux_monitor_hook disable >/dev/null; c_grn "✓ �
 # ── 「在等你回复」通知 hook（Notification，改 ~/.claude/settings.json）──
 waiting_notify_hook() {
   local src; src="$(current_source)"
-  local ed cd_
+  local ed cd_ sd
   # `|| true` 不能省：set -e 下取值失败会直接结束脚本，而升级窗口期里旧版 config.py
   # 还没有 waiting_notify 这些键（get 返回非 0），照样得能注册 hook。
   ed="$(COOLEST_HOME="$DATA_DIR" "$PYTHON" "$src/coolest_config.py" get modules.tmux_monitor.events_dir 2>/dev/null || true)"; ed="${ed:-/tmp/coolest-events}"
   cd_="$(COOLEST_HOME="$DATA_DIR" "$PYTHON" "$src/coolest_config.py" get modules.waiting_notify.cooldown 2>/dev/null || true)"; cd_="${cd_:-60}"
-  "$PYTHON" - "$1" "$src" "$SETTINGS" "$ed" "$cd_" <<'PY'
+  # start_dir 必须和 task_start/done（见 tmux_monitor_hook 的 _env）取同一个 config 值：
+  # task_waiting 要按 session_id 读 task_start 落的文件拿「我发了什么」，两边目录不一致
+  # 就永远读空。默认值也保持和 task_start.py 源码默认一致。
+  sd="$(COOLEST_HOME="$DATA_DIR" "$PYTHON" "$src/coolest_config.py" get modules.tmux_monitor.start_dir 2>/dev/null || true)"; sd="${sd:-/tmp/coolest-tmux_monitor}"
+  # 复用 task_start：waiting 单独启用也得注册 UserPromptSubmit→task_start，否则 .start 落不下、
+  # 「我发了什么」恒空。命令串要和 tmux_monitor_hook 逐字一致，故 threshold 也按同一 config/默认取。
+  local th
+  th="$(COOLEST_HOME="$DATA_DIR" "$PYTHON" "$src/coolest_config.py" get modules.tmux_monitor.threshold 2>/dev/null || true)"; th="${th:-60}"
+  "$PYTHON" - "$1" "$src" "$SETTINGS" "$ed" "$cd_" "$sd" "$th" <<'PY'
 import json, os, sys
-action, src_dir, settings_path, events_dir, cooldown = sys.argv[1:6]
+action, src_dir, settings_path, events_dir, cooldown, start_dir, threshold = sys.argv[1:8]
 tw = os.path.join(src_dir, "hooks", "task_waiting.py")
-_env = (f"COOLEST_EVENTS_DIR={events_dir} COOLEST_WAITING_DIR=/tmp/coolest-waiting "
-        f"COOLEST_WAITING_COOLDOWN={cooldown}")
+ts = os.path.join(src_dir, "hooks", "task_start.py")
+td = os.path.join(src_dir, "hooks", "task_done.py")
+_env = (f"COOLEST_TMUXMON_DIR={start_dir} COOLEST_EVENTS_DIR={events_dir} "
+        f"COOLEST_WAITING_DIR=/tmp/coolest-waiting COOLEST_WAITING_COOLDOWN={cooldown}")
 # [ -f ] 守卫：代码还没部署到位（未合入/未 pull）时静默跳过，避免「新 hook + 旧 watcher」
 # 把 waiting 事件当成完成事件塞进 tmux 面板亮假灯。
 cmd = f"[ -f {tw} ] && {_env} python3 {tw} || true"
+# 必须与 tmux_monitor_hook 的 cmd_start 逐字相同，好让下面 add() 去重、两处共用同一条 hook。
+cmd_start = f"COOLEST_TMUXMON_DIR={start_dir} COOLEST_EVENTS_DIR={events_dir} COOLEST_TMUXMON_THRESHOLD={threshold} python3 {ts}"
 os.makedirs(os.path.dirname(settings_path), exist_ok=True)
 data = {}
 if os.path.exists(settings_path):
@@ -373,6 +392,17 @@ if os.path.exists(settings_path):
     except Exception:
         data = {}
 hooks = data.setdefault("hooks", {})
+def entries(e): return hooks.setdefault(e, [])
+def has(e, c):
+    return any(h.get("command") == c for g in entries(e) for h in g.get("hooks", []))
+def add(e, c):
+    if not has(e, c): entries(e).append({"hooks": [{"type": "command", "command": c}]})
+def remove(e, needle):
+    kept = []
+    for g in entries(e):
+        g["hooks"] = [h for h in g.get("hooks", []) if needle not in h.get("command", "")]
+        if g["hooks"]: kept.append(g)
+    hooks[e] = kept
 ent = hooks.setdefault("Notification", [])
 # 按 notification_type 分 matcher 注册：claude 只在对应类型时才跑 hook。
 # permission_prompt=弹授权框（立即）；idle_prompt=等你输入满 messageIdleNotifThresholdMs。
@@ -382,8 +412,17 @@ ent = [g for g in ent
 if action == "enable":
     for m in MATCHERS:
         ent.append({"matcher": m, "hooks": [{"type": "command", "command": cmd}]})
+    add("UserPromptSubmit", cmd_start)  # 幂等：tmux_monitor 已注册同串则跳过
     print("registered")
 else:
+    # Stop/task_done 才代表 tmux monitor 的实际所有权；按 config 会让连续 disable/uninstall
+    # 在两个开关仍为 true 时互相保留共享 hook。
+    tmux_installed = any(
+        td in h.get("command", "") for g in entries("Stop")
+        for h in g.get("hooks", [])
+    )
+    if not tmux_installed:
+        remove("UserPromptSubmit", ts)
     print("removed")
 hooks["Notification"] = ent
 if not ent:

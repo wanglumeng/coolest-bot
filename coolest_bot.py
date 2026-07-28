@@ -78,9 +78,26 @@ BATCH_WINDOW = 2.5
 MAX_BATCH = 10
 TMUX_MONITOR_POLL = 3
 
+
+def _parse_timeout_config(value):
+    """配置里的 off/0 表示不限时；正整数继续兼容旧配置。"""
+    if value is None or value is False:
+        return None
+    if isinstance(value, str) and value.strip().lower() in (
+        "",
+        "off",
+        "none",
+        "disable",
+        "disabled",
+    ):
+        return None
+    timeout = int(value)
+    return None if timeout <= 0 else timeout
+
+
 # 行为默认（来自 config.behavior）
 _BEH = C.behavior()
-TIMEOUT = int(_BEH.get("timeout", 300))
+TIMEOUT = _parse_timeout_config(_BEH.get("timeout", "off"))
 DEFAULT_PROJ = C.expand(_BEH.get("project_dir", "~"))
 DEFAULT_HEARTBEAT = int(_BEH.get("heartbeat", 0))  # 进度提醒间隔（秒）；0=关闭（默认）
 
@@ -541,6 +558,11 @@ MODEL_ALIASES = {
     "haiku": "claude-haiku-4-5-20251001",
     "fable": "claude-fable-5",
 }
+CODEX_MODEL_ALIASES = {
+    "sol": "gpt-5.6-sol",
+    "terra": "gpt-5.6-terra",
+    "luna": "gpt-5.6-luna",
+}
 
 
 def _resolve_model(name: str) -> str:
@@ -556,9 +578,14 @@ def _resolve_model(name: str) -> str:
     return raw
 
 
+def _resolve_codex_model(name: str) -> str:
+    raw = str(name or "").strip()
+    return CODEX_MODEL_ALIASES.get(raw.lower(), raw)
+
+
 DEFAULT_MODEL = _resolve_model(_BEH.get("default_model", "sonnet"))
 # codex 默认不指定模型（用 codex 自己 ~/.codex/config.toml 的默认），除非 behavior.codex_model 配了
-DEFAULT_MODEL_CODEX = str(_BEH.get("codex_model", "") or "").strip()
+DEFAULT_MODEL_CODEX = _resolve_codex_model(_BEH.get("codex_model", ""))
 # 会话级模型按引擎分开存：/model 只改当前引擎的
 _session_models = {"claude": DEFAULT_MODEL, "codex": DEFAULT_MODEL_CODEX}
 
@@ -1020,7 +1047,7 @@ _HELP = (
     "- `/heartbeat <秒|off|reset>` — 改/关进度提醒（长任务震动太频可关）\n"
     "- `/config` 查看全部 · `/config <键>` 查看 · `/config <键> <值>` 改（持久，重启保留）\n"
     "- `/engine <claude|codex>` — 一键切换对话引擎（上下文/模型按引擎独立保存）\n"
-    "- `/model <opus|sonnet|haiku|fable|reset>` — 改当前引擎的本会话模型（codex 下原样传 model id）\n"
+    "- `/model <opus|sonnet|haiku|fable|sol|terra|luna|reset>` — 改当前引擎的本会话模型\n"
     "- `/new` — 清空会话，下一条起全新对话（持久记忆保留）\n"
     "- `/stop` — 立即停止正在执行的任务（即使没超时/没完成），并清空排队\n\n"
     "**持久记忆（跨会话）**\n"
@@ -1338,7 +1365,8 @@ def cmd_timeout(args: str) -> str:
     a = args.strip().lower()
     if not a:
         return (
-            f"⏱ 当前会话超时：**{_fmt_timeout(_session_timeout)}**（默认 {TIMEOUT}s）\n"
+            f"⏱ 当前会话超时：**{_fmt_timeout(_session_timeout)}**"
+            f"（默认 {_fmt_timeout(TIMEOUT)}）\n"
             "- `/timeout <秒>` 设新值（≥10）\n- `/timeout off` 取消限时\n"
             "- `/timeout reset` 恢复默认\n"
             "单条临时改：消息前缀 `!t<秒>` 或 `!toff`。"
@@ -1348,7 +1376,7 @@ def cmd_timeout(args: str) -> str:
         return "⏱ 已取消本会话超时限制。\n⚠️ 长任务会一直占用串行队列；卡住可 `/stop` 或 `/timeout reset`。"
     if a in ("reset", "default", "默认", "恢复"):
         _session_timeout = TIMEOUT
-        return f"⏱ 已恢复默认超时 {TIMEOUT}s。"
+        return f"⏱ 已恢复默认超时：{_fmt_timeout(TIMEOUT)}。"
     if a.isdigit():
         n = int(a)
         if n < 10:
@@ -1395,9 +1423,9 @@ def _refresh_behavior_runtime():
     global TIMEOUT, DEFAULT_MODEL, DEFAULT_MODEL_CODEX, DEFAULT_HEARTBEAT, DEFAULT_ENGINE
     global _session_timeout, _session_heartbeat, _session_engine
     beh = C.behavior()
-    TIMEOUT = int(beh.get("timeout", 300))
+    TIMEOUT = _parse_timeout_config(beh.get("timeout", "off"))
     DEFAULT_MODEL = _resolve_model(beh.get("default_model", "sonnet"))
-    DEFAULT_MODEL_CODEX = str(beh.get("codex_model", "") or "").strip()
+    DEFAULT_MODEL_CODEX = _resolve_codex_model(beh.get("codex_model", ""))
     DEFAULT_HEARTBEAT = int(beh.get("heartbeat", 0))
     DEFAULT_ENGINE = _resolve_engine(beh.get("engine", "claude")) or "claude"
     _session_timeout = TIMEOUT
@@ -1523,7 +1551,11 @@ def cmd_model(args: str) -> str:
             + "、".join(f"`{k}`→{v}" for k, v in MODEL_ALIASES.items())
             + "）\n"
             if engine == "claude"
-            else "- `/model <model id>` 切换（如 `gpt-5.2`；无别名，原样传给 codex）\n"
+            else (
+                "- `/model <名字>` 切换（别名："
+                + "、".join(f"`{k}`→{v}" for k, v in CODEX_MODEL_ALIASES.items())
+                + "；也可直接填 model id）\n"
+            )
         )
         default_note = (
             ""
@@ -1542,7 +1574,7 @@ def cmd_model(args: str) -> str:
             DEFAULT_MODEL if engine == "claude" else DEFAULT_MODEL_CODEX
         )
         return f"🧠 已恢复 {engine} 默认模型 **{_session_models[engine] or '（引擎默认）'}**。"
-    resolved = _resolve_model(a) if engine == "claude" else a
+    resolved = _resolve_model(a) if engine == "claude" else _resolve_codex_model(a)
     _session_models[engine] = resolved
     note = f"（别名 {a} → {resolved}）" if resolved != a else ""
     return (
@@ -1722,7 +1754,16 @@ _NTYPE_LABEL = {
 
 
 def format_waiting_event(e: dict) -> str:
+    # 卡片要回答「这窗口在干嘛、卡在哪」：first=我给它发的指令（task_waiting 从 start 文件读），
+    # said=它卡住时说的最后一句（notify_waiting 现抓 pane）。两者都尽量带上，让你不切过去
+    # 就知道该不该理它。message 是 claude 给的系统文案（"等你授权"等），放最后兜底。
     lines = [f"**窗口:** {_hl(e.get('win', '?'))}"]
+    first = (e.get("first") or "").strip()
+    if first:
+        lines.append(f"**本轮输入:** {first}")
+    said = (e.get("said") or "").strip()
+    if said:
+        lines.append(f"**Agent 回复:** {said}")
     msg = (e.get("message") or "").strip()
     if msg:
         lines.append(f"**详情:** {msg}")
@@ -1732,6 +1773,15 @@ def format_waiting_event(e: dict) -> str:
 def notify_waiting(e: dict):
     """真推送一条 —— 这条就是要把你从别的事里拉回来，故走 orange（需你决策）。"""
     label = _NTYPE_LABEL.get(e.get("ntype") or "", "在等你")
+    # 「它说的最后一句」在 coolest 侧现抓（而非 hook 里抓）：hook 挂在 claude 收尾路径上要
+    # 保持轻量离线，capture-pane 放这里跑不阻塞 agent；且「在等你」时 pane 卡住不动，内容稳定。
+    if not e.get("said"):
+        try:
+            _, said = _pane_state(e.get("pane") or "")
+            if said:
+                e["said"] = said
+        except Exception:
+            pass
     send_card(
         f"⏳ {e.get('win', '?')} {label}", format_waiting_event(e), template="orange"
     )
@@ -1743,6 +1793,7 @@ def notify_waiting(e: dict):
 # 失去「任务在动」的感知。故把【更新】与【打扰】解耦：完成事件只刷新同一张常驻卡片
 # （PATCH 已发出的卡 = 编辑，不产生新消息、不推送），面板本身钉在会话顶部随时可看。
 PANEL_FILE = C.VAR_DIR / "tmux_panel.json"
+PIN_CHAT_FILE = C.VAR_DIR / "pin_chat.json"
 
 
 def _panel_state() -> dict:
@@ -1774,6 +1825,28 @@ def _card_json(title: str, body_md: str, template: str = "blue") -> str:
     return json.dumps(card, ensure_ascii=False)
 
 
+def _save_pin_chat(uid: str, chat_id: str):
+    if not uid or not chat_id:
+        return
+    try:
+        tmp = str(PIN_CHAT_FILE) + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"owner_open_id": uid, "chat_id": chat_id}, f)
+        os.replace(tmp, PIN_CHAT_FILE)
+    except Exception as e:
+        log.error("pin chat save: %s", e)
+
+
+def _saved_pin_chat(uid: str) -> str:
+    try:
+        st = json.loads(PIN_CHAT_FILE.read_text() or "{}")
+        if st.get("owner_open_id") == uid:
+            return st.get("chat_id") or ""
+    except Exception:
+        pass
+    return ""
+
+
 def _card_send_get_id(title: str, body_md: str, uid: str) -> str:
     """发一张卡并拿回 message_id（send_card 不回 id，面板需要 id 才能原地改）。"""
     cmd = [
@@ -1793,7 +1866,12 @@ def _card_send_get_id(title: str, body_md: str, uid: str) -> str:
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
     out = r.stdout[r.stdout.find("{") :] if "{" in r.stdout else ""
     try:
-        return ((json.loads(out).get("data") or {}).get("message_id")) or ""
+        response = json.loads(out)
+        if not response.get("ok"):
+            return ""
+        data = response.get("data") or {}
+        _save_pin_chat(uid, data.get("chat_id") or "")
+        return data.get("message_id") or ""
     except Exception:
         log.error("panel send: %s", (r.stderr or r.stdout)[:200])
         return ""
@@ -1841,15 +1919,42 @@ def _card_pin(mid: str):
         log.error("panel pin: %s", e)
 
 
-def _card_unpin(mid: str):
+def _card_unpin(mid: str) -> bool:
     """取消置顶。换新面板时把旧的摘掉 —— 否则 Pin 栏里会积一堆过期面板。"""
     try:
-        subprocess.run(
+        r = subprocess.run(
+            [
+                "lark-cli",
+                "im",
+                "pins",
+                "delete",
+                "--as",
+                "bot",
+                "--message-id",
+                mid,
+                "--yes",
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        out = r.stdout[r.stdout.find("{") :] if "{" in r.stdout else ""
+        return r.returncode == 0 and bool(json.loads(out).get("ok"))
+    except Exception as e:
+        log.error("panel unpin: %s", e)
+        return False
+
+
+def _message_chat_id(mid: str) -> str:
+    try:
+        r = subprocess.run(
             [
                 "lark-cli",
                 "api",
-                "DELETE",
-                f"/open-apis/im/v1/pins/{mid}",
+                "GET",
+                f"/open-apis/im/v1/messages/{mid}",
                 "--as",
                 "bot",
                 "--format",
@@ -1859,8 +1964,85 @@ def _card_unpin(mid: str):
             text=True,
             timeout=15,
         )
+        out = r.stdout[r.stdout.find("{") :] if "{" in r.stdout else ""
+        response = json.loads(out)
+        if r.returncode != 0 or not response.get("ok"):
+            return ""
+        data = response.get("data") or {}
+        items = data.get("items") or []
+        return (items[0].get("chat_id") if items else data.get("chat_id")) or ""
     except Exception as e:
-        log.error("panel unpin: %s", e)
+        log.error("pin chat lookup: %s", e)
+        return ""
+
+
+def _chat_pins(chat_id: str):
+    try:
+        r = subprocess.run(
+            [
+                "lark-cli",
+                "im",
+                "pins",
+                "list",
+                "--as",
+                "bot",
+                "--chat-id",
+                chat_id,
+                "--page-all",
+                "--page-limit",
+                "0",
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        out = r.stdout[r.stdout.find("{") :] if "{" in r.stdout else ""
+        response = json.loads(out)
+        if r.returncode != 0 or not response.get("ok"):
+            return None
+        data = response.get("data") or {}
+        return [
+            item.get("message_id")
+            for item in data.get("items") or []
+            if item.get("message_id")
+        ]
+    except Exception as e:
+        log.error("pin list: %s", e)
+        return None
+
+
+def reset_pins_on_startup() -> int:
+    """启动时清空机主私聊的 Pin，并让两个常驻面板重新发卡、重新置顶。"""
+    uid = owner()
+    if not uid:
+        return 0
+    panel_states = ((_panel_state, _panel_save), (_mr_panel_state, _mr_panel_save))
+    states = [(load(), save) for load, save in panel_states]
+    mids = [st.get("message_id") for st, _save in states if st.get("message_id")]
+    chat_id = _saved_pin_chat(uid)
+    if not chat_id:
+        for mid in mids:
+            chat_id = _message_chat_id(mid)
+            if chat_id:
+                _save_pin_chat(uid, chat_id)
+                break
+
+    for st, save in states:
+        st.update({"message_id": "", "hash": ""})
+        save(st)
+
+    if not chat_id:
+        log.warning("startup pin reset skipped: owner chat not found")
+        return 0
+    pins = _chat_pins(chat_id)
+    if pins is None:
+        log.warning("startup pin reset failed: unable to list pins")
+        return 0
+    removed = sum(1 for mid in pins if _card_unpin(mid))
+    log.info("startup pin reset: removed %d/%d", removed, len(pins))
+    return len(pins)
 
 
 def _starts(start_dir: str) -> dict:
@@ -1920,10 +2102,24 @@ def _claude_panes() -> list:
 # 时这行消失。这是「正在干活 vs 已停下」最可靠的信号 —— 比抓终端最后一行强得多，最后一行
 # 往往是 claude 的状态栏（"auto mode on…"），没有信息量。
 _SPIN_RE = re.compile(r"^[✻✽✢·*+✶✻]\s+\w+…")
+# codex 抓屏识别：底部状态栏形如
+# `gpt-5.6-sol high · <repo> · master · Working · Fast off · Main`。用 Fast 开关
+# 识别状态栏，不绑定第一个模型名字段必须以 gpt- 开头。用户排队输入时底栏
+# 会被 `tab to queue message` 替换，但上方仍有 `• Working (21s • …)`，故两种形态
+# 都认。忙态只认 2026-07-21 真实 pane 实测到的 Working；登录页、菜单、
+# approval 等其他状态均不猜成 busy。
+_CODEX_BUSY_LINE_RE = re.compile(r"^•\s+Working\s*\(")
+_CODEX_STATUS_RE = re.compile(
+    r"·\s*Fast (?:on|off)\b|^•\s+Working\s*\(|^Ready\s*·", re.MULTILINE
+)
+_CODEX_BUSY_RE = re.compile(r"(?:^|[•·]\s*)Working(?:\s*[·(]|$)", re.MULTILINE)
+_CODEX_TURN_DONE_RE = re.compile(r"^─+\s+Worked for\b")
 
 
 def _pane_state(pane: str) -> tuple:
-    """(是否在干活, 最后一句话)。最后一句取 `●` 开头的行 —— 那是 claude 说的话。"""
+    """(是否在干活, 最后一句话)。claude 说的话是 `●` 开头行、忙时打 `✻ …` 转圈；codex 说的
+    话是 `•` 开头行、闲时状态栏有 `· Ready ·`。两种 agent 统一尽力而为，抓不到就返回空串
+    （上层会优雅降级，只显示 first + 系统文案）。"""
     try:
         r = subprocess.run(
             ["tmux", "capture-pane", "-p", "-t", pane],
@@ -1934,13 +2130,23 @@ def _pane_state(pane: str) -> tuple:
     except Exception:
         return False, ""
     lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
-    busy = any(_SPIN_RE.match(ln) for ln in lines[-6:])
-    said = [ln.lstrip("● ").strip() for ln in lines if ln.startswith("●")]
+    tail = "\n".join(lines[-8:])
+    if _CODEX_STATUS_RE.search(tail):
+        # 只有实测忙态 Working 才 arm；未知停留态宁可当 idle，不制造假完成。
+        busy = bool(_CODEX_BUSY_RE.search(tail))
+        said = [
+            ln.lstrip("•● ").strip()
+            for ln in lines
+            if ln[:1] in "•●" and not _CODEX_BUSY_LINE_RE.match(ln)
+        ]
+    else:
+        busy = any(_SPIN_RE.match(ln) for ln in lines[-6:])
+        said = [ln.lstrip("● ").strip() for ln in lines if ln.startswith("●")]
     return busy, (said[-1] if said else "")
 
 
 def render_panel(st: dict, start_dir: str) -> str:
-    """一行一个 claude pane，靠 emoji 亮灯区分三态：
+    """一行一个 agent pane，靠 emoji 亮灯区分三态：
 
       🟢 在干活 —— 只给灯 + 已跑时长，不写字（要的是一眼扫过去，不是读句子）
       🔔 完事了 —— 唯一带正文的一行：耗时 + 当时的任务首句 → 你知道该去看哪个窗口、看什么
@@ -1952,7 +2158,7 @@ def render_panel(st: dict, start_dir: str) -> str:
     starts = _starts(start_dir)
     dones = st.get("done_by_pane", {})
     rows = []
-    for pane, label in _claude_panes():
+    for pane, label in _monitored_panes():
         busy, _ = _pane_state(pane)
         started, first = starts.get(pane, (0, ""))
         d = dones.get(pane)
@@ -1969,7 +2175,7 @@ def render_panel(st: dict, start_dir: str) -> str:
         else:
             rows.append(f"⚪ **{label}**")
     if not rows:
-        rows = ["（当前没有跑 claude 的 tmux pane）"]
+        rows = ["（当前没有跑 Claude/Codex 的 tmux pane）"]
     lit = len(dones)
     # 没有灯亮时不占一行 —— 一个空占位符（曾经写作「—」）除了让人问「这横杠干嘛的」没别的用
     head = [f"🔔 **待查看 · {lit}**", ""] if lit else []
@@ -1988,6 +2194,7 @@ def panel_update(events: list = None):
     if not uid:
         return
     st = _panel_state()
+    old = st.get("message_id")
     today = time.strftime("%Y-%m-%d")
     if st.get("date") != today:  # 每天换一张新面板：太老的消息飞书不让改
         st = {"date": today, "done_by_pane": {}, "message_id": "", "hash": ""}
@@ -2005,7 +2212,7 @@ def panel_update(events: list = None):
     # 同时清掉已经不存在的 pane（窗口关了），免得灯永远亮着。
     starts = _starts(start_dir)
     live = {}
-    for pane, _label in _claude_panes():
+    for pane, _label in _monitored_panes():
         busy, _ = _pane_state(pane)
         live[pane] = (busy, starts.get(pane, (0, ""))[0])
     for pane in list(dones):
@@ -2027,7 +2234,6 @@ def panel_update(events: list = None):
         st["hash"] = sig
         _panel_save(st)
         return
-    old = st.get("message_id")
     mid = _card_send_get_id(title, body, uid)  # 没有面板 / 旧卡改不动 → 新发一张并置顶
     if not mid:
         return
@@ -2039,9 +2245,224 @@ def panel_update(events: list = None):
     _panel_save(st)
 
 
+def _codex_panes() -> list:
+    """tmux 里跑 codex 的 pane：[(pane_id, 展示名)]。
+
+    新版 pane_current_command 会直接报 codex，此时不依赖用户可定制的状态栏；旧版报 node，
+    才抓屏用状态栏特征确认，避免把别的 node 进程误判成 codex。
+    """
+    try:
+        r = subprocess.run(
+            [
+                "tmux",
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_id}\t#I\t#W\t#{pane_current_command}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return []
+    out = []
+    for ln in r.stdout.splitlines():
+        p = ln.split("\t")
+        if len(p) < 4 or p[3] not in ("node", "codex"):
+            continue
+        if p[3] == "codex":
+            out.append((p[0], f"窗口 {p[1]}（{p[2]}）"))
+            continue
+        try:
+            cap = subprocess.run(
+                ["tmux", "capture-pane", "-p", "-t", p[0]],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout
+        except Exception:
+            continue
+        if _CODEX_STATUS_RE.search("\n".join(cap.splitlines()[-8:])):
+            out.append((p[0], f"窗口 {p[1]}（{p[2]}）"))
+    return out
+
+
+def _monitored_panes() -> list:
+    """同时返回 Claude/Codex pane，并在面板标签里标明引擎。"""
+    return [
+        *((pane, f"{label} · Claude") for pane, label in _claude_panes()),
+        *((pane, f"{label} · Codex") for pane, label in _codex_panes()),
+    ]
+
+
+def _codex_history_lines(pane: str) -> list:
+    try:
+        r = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-S", "-1000", "-t", pane],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return []
+    return r.stdout.splitlines()
+
+
+def _codex_last_prompt(pane: str) -> str:
+    """抓取 Codex TUI 当前工作轮的用户 prompt，供完成面板展示。"""
+    lines = _codex_history_lines(pane)
+    # 底部 composer 的占位文案和排队输入也以 › 开头；只有当前 Working
+    # 标记之前的最后一个 › 已进入转录区，才是这轮真正提交的 prompt。
+    turn_start = 0
+    for idx in range(len(lines) - 1, -1, -1):
+        if _CODEX_TURN_DONE_RE.match(lines[idx].strip()):
+            turn_start = idx + 1
+            break
+    for working_idx in range(len(lines) - 1, turn_start - 1, -1):
+        if not _CODEX_BUSY_LINE_RE.match(lines[working_idx].strip()):
+            continue
+        for line in reversed(lines[turn_start:working_idx]):
+            if line.startswith("›"):
+                return line[1:].strip()
+        break
+    return ""
+
+
+def _codex_last_completed_turn(pane: str) -> tuple:
+    """返回最近完成轮的 (prompt, marker)，marker 用于判断是否刚完成了新一轮。"""
+    lines = _codex_history_lines(pane)
+    turn_end = None
+    turn_start = 0
+    for idx in range(len(lines) - 1, -1, -1):
+        if not _CODEX_TURN_DONE_RE.match(lines[idx].strip()):
+            continue
+        if turn_end is None:
+            turn_end = idx
+        else:
+            turn_start = idx + 1
+            break
+    if turn_end is None:
+        return "", ""
+    prompt = ""
+    for line in reversed(lines[turn_start:turn_end]):
+        if line.startswith("›"):
+            prompt = line[1:].strip()
+            break
+    marker_start = max(turn_start, turn_end - 20)
+    marker_text = prompt + "\n" + "\n".join(lines[marker_start : turn_end + 1])
+    marker = hashlib.sha256(marker_text.encode()).hexdigest()
+    return prompt, marker
+
+
+def _codex_last_completed_prompt(pane: str) -> str:
+    """抓取最近完成轮的 prompt，供格式解析回归测试和诊断使用。"""
+    return _codex_last_completed_turn(pane)[0]
+
+
+# coolest 无法替已有交互式 Codex TUI 安全地预置信任 hook，故用轮询抓屏补齐完成面板和
+# 「在等你」通知：pane 从忙转闲时立刻记一次完成，静止满阈值秒后再推一次等待提醒。
+# per-pane 记住本轮状态，重新忙起来才清零，避免持续空闲时重复完成或重复推送。
+_CODEX_WAIT: dict = {}
+
+
+def poll_codex_waiting():
+    waiting = C.module("waiting_notify")
+    notify_enabled = waiting.get("enabled", True)
+    panel_enabled = C.module_enabled("tmux_monitor")
+    thresh = int(waiting.get("codex_idle_sec", 45))
+    now = int(time.time())
+    live = {}
+    for pane, label in _codex_panes():
+        busy, said = _pane_state(pane)
+        st = _CODEX_WAIT.get(pane) or {
+            "armed": False,
+            "busy_since": None,
+            "idle_since": None,
+            "notified": False,
+            "done_reported": False,
+            "first": "",
+            "completed_marker": "",
+        }
+        if busy:
+            current_prompt = _codex_last_prompt(pane)
+            if (
+                not st["armed"]
+                or st["idle_since"] is not None
+                or (current_prompt and st["first"] and current_prompt != st["first"])
+            ):
+                _, completed_marker = _codex_last_completed_turn(pane)
+                st = {
+                    "armed": True,
+                    "busy_since": now,
+                    "idle_since": None,
+                    "notified": False,
+                    "done_reported": False,
+                    "first": current_prompt,
+                    "completed_marker": completed_marker,
+                }
+            elif current_prompt and not st["first"]:
+                st["first"] = current_prompt
+        elif not st["armed"]:
+            # 首次看到就已空闲（coolest 刚启动 / pane 新出现）：只建立基线，不计时。
+            # 必须先观察到一次 busy、之后转闲才算「它刚停下来等你」——否则 coolest 每次
+            # 重启，所有本来就闲着的 codex pane 都会在阈值秒后集体误报一轮（_CODEX_WAIT
+            # 在内存里，重启即清零，不 arm 的话每次重启都重复通知）。
+            pass
+        else:
+            if st["idle_since"] is None:
+                completed_prompt, completed_marker = _codex_last_completed_turn(pane)
+                if (
+                    completed_prompt
+                    and completed_marker
+                    and completed_marker != st.get("completed_marker")
+                ):
+                    st["first"] = completed_prompt
+                st["completed_marker"] = completed_marker
+                st["idle_since"] = now
+            if panel_enabled and not st["done_reported"]:
+                busy_since = st["busy_since"]
+                panel_update(
+                    [
+                        {
+                            "pane": pane,
+                            "elapsed": (
+                                max(0, now - busy_since)
+                                if busy_since is not None
+                                else 0
+                            ),
+                            "first": st["first"],
+                            "ts": now,
+                        }
+                    ]
+                )
+                st["done_reported"] = True
+            if (
+                notify_enabled
+                and now - st["idle_since"] >= thresh
+                and not st["notified"]
+            ):
+                notify_waiting(
+                    {
+                        "kind": "waiting",
+                        "win": label,
+                        "pane": pane,
+                        "ntype": "idle_prompt",
+                        "said": said,
+                        "first": st["first"],
+                        "message": "",
+                    }
+                )
+                st["notified"] = True
+        live[pane] = st
+    _CODEX_WAIT.clear()
+    _CODEX_WAIT.update(live)
+
+
 def tmux_monitor_watcher(events_dir: str):
     os.makedirs(events_dir, exist_ok=True)
     tm = C.module("tmux_monitor")
+    panel_enabled = tm.get("enabled", False)
     mode = tm.get("mode", "panel")  # panel（默认）| message（旧的逐条推送）| both
     refresh = int(tm.get("panel_refresh", 15))
     last_refresh = 0.0
@@ -2067,18 +2488,24 @@ def tmux_monitor_watcher(events_dir: str):
                         notify_waiting(e)
                     os.remove(path)
                     continue
-                if mode in ("message", "both"):
+                if panel_enabled and mode in ("message", "both"):
                     send_card("✅ tmux 任务完成", format_task_event(e), template="green")
-                events.append(e)
-                log.info(
-                    "tmux_monitor %s: %s %ds", mode, e.get("win"), e.get("elapsed")
-                )
+                if panel_enabled:
+                    events.append(e)
+                    log.info(
+                        "tmux_monitor %s: %s %ds",
+                        mode,
+                        e.get("win"),
+                        e.get("elapsed"),
+                    )
                 os.remove(path)
-            if mode in ("panel", "both"):
+            if panel_enabled and mode in ("panel", "both"):
                 # 有新事件立刻刷；否则按 panel_refresh 定期刷（让「在跑」的耗时也在动）
                 if events or time.time() - last_refresh >= refresh:
                     panel_update(events)
                     last_refresh = time.time()
+            # codex 无 hook，「在等你」靠轮询抓屏兜底（claude 走上面的 waiting 事件）。
+            poll_codex_waiting()
         except Exception as ex:
             log.error("tmux_monitor_watcher: %s", ex)
         time.sleep(TMUX_MONITOR_POLL)
@@ -2561,6 +2988,7 @@ def mr_panel_update():
         return
     snaps = mr_monitor.panel_snapshots()
     st = _mr_panel_state()
+    old = st.get("message_id")
     today = time.strftime("%Y-%m-%d")
     if st.get("date") != today:  # 每天换新卡：太老的消息飞书不让改
         st = {"date": today, "message_id": "", "hash": ""}
@@ -2575,7 +3003,6 @@ def mr_panel_update():
         st["hash"] = sig
         _mr_panel_save(st)
         return
-    old = st.get("message_id")
     mid = _card_send_get_id(title, body, uid)
     if not mid:
         return
@@ -2626,10 +3053,10 @@ def start_modules():
     if C.module_enabled("startup_greeting"):
         threading.Thread(target=send_startup_greeting, daemon=True).start()
         log.info("module: startup_greeting on")
-    if C.module_enabled("tmux_monitor"):
+    if C.module_enabled("tmux_monitor") or C.module_enabled("waiting_notify"):
         ev = C.module("tmux_monitor").get("events_dir", "/tmp/coolest-events")
         threading.Thread(target=tmux_monitor_watcher, args=(ev,), daemon=True).start()
-        log.info("module: tmux_monitor on (events_dir=%s)", ev)
+        log.info("module: tmux watcher on (events_dir=%s)", ev)
     if C.module_enabled("morning_summary"):
         threading.Thread(target=morning_thread, daemon=True).start()
         log.info(
@@ -2720,6 +3147,10 @@ def main():
     else:
         log.warning("bot_open_id 未配置/探测失败：群聊 @ 触发将不可用（私聊不受影响）")
 
+    # 每个 lark-cli 进程都会取 bot token；批量取消 Pin 后立即并发启动卡片线程和事件流，
+    # 会撞 token 端点限流。仅有实际 Pin 写请求时稍作冷却，空 Pin 启动不等待。
+    if reset_pins_on_startup():
+        time.sleep(2)
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=reminder_thread, daemon=True).start()
     start_modules()

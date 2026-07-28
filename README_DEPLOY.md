@@ -100,7 +100,7 @@ $EDITOR ~/coolest-bot/config.json
 | `gitlab.host` / `project_id` / `project_path` | 你的 GitLab 基地址 / 项目数字 ID / `group/project`（拼 web 链接）；启用 GitLab 功能前必填 | 空 / `0` / 空 | 用到才填 |
 | `gitlab.token_sh` | 一个 `export GITLAB_TOKEN=...` 的脚本路径 | `~/.store/gitlab_token.sh` | 否 |
 | `nightly.status_tsv` | 可选外部集成：`/build`、早报 读的 TSV 状态日志；留空则不显示该段 | 空 | 否 |
-| `behavior.default_model` / `timeout` / `project_dir` | 默认模型 / 超时秒 / claude 工作目录 | `sonnet` / `300` / `~` | 否 |
+| `behavior.default_model` / `timeout` / `project_dir` | 默认模型 / 超时（`off` 或秒数）/ claude 工作目录 | `sonnet` / `off` / `~` | 否 |
 | `behavior.heartbeat` | 长任务进度提醒间隔（秒），`0`=关闭（默认）；`/heartbeat` 可临时开 | `0` | 否 |
 
 ---
@@ -118,6 +118,8 @@ $EDITOR ~/coolest-bot/config.json
 | `mr_monitor` | 巡检名下 open MR 风吹草动（推「变化」） | `interval`(秒) | off |
 | `mr_panel` | 名下 open MR 现状 → 常驻卡（显示「现状」） | `interval`(秒)、`pin` | off |
 | `tmux_send` | `/tmux` 向 tmux 窗口/pane 注入命令（=远程执行，敏感） | `capture_lines` | off |
+
+coolest 每次启动会先清空与机主私聊会话里的全部 Pin，再由启用的 tmux/MR 面板重新发卡并置顶，避免重启后残留旧 Pin。
 
 **tmux_monitor 需 claude hook**（在 claude 进程侧触发，不在 bot 内）：
 ```bash
@@ -150,10 +152,12 @@ $EDITOR ~/coolest-bot/config.json
 - 对话：普通消息默认保留上下文；`!! <消息>` 不带上下文；`!t<秒>`/`!toff` 临时改超时
 - `/stop` 立即停止正在执行的任务（即使没超时/没完成）并清空排队
 - `/new` 重置会话；`/timeout`、`/heartbeat`（关/调进度提醒）、`/model`；`/remember`、`/forget`、`/memory`
+- `timeout` 默认 `off`（不限时）；需要限制时用 `/timeout <秒>` 临时设置，或将 `behavior.timeout` 持久设为秒数。
 - `/engine <claude|codex>` 一键切换对话引擎（会话级；上下文、模型按引擎独立保存，切回可续聊）。
   codex 引擎需先 `npm install -g @openai/codex` 并 `codex login`；切换和每次调用前都会检查
   `codex login status`，未登录时拒绝运行。持久默认用 `/config behavior.engine codex`，
-  codex 模型用 `/config behavior.codex_model <id>`（空=用 codex 自己的默认）。Codex 使用
+  codex 模型可用 `/model sol|terra|luna` 会话级切换，或用
+  `/config behavior.codex_model <sol|terra|luna|完整 id>` 持久设置（空=用 codex 自己的默认）。Codex 使用
   `approval_policy=never` + `sandbox_mode=workspace-write` 无人值守运行并保留联网能力，不再绕过 sandbox。
   **别高估这层 sandbox 的收益**：workspace-write 的可写根 = cwd = `behavior.project_dir`，而默认就是
   `~`，且叠加了 `network_access=true`，codex 的 workspace-write 本身还允许**全盘读**。净效果 =

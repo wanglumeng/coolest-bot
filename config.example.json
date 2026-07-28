@@ -19,7 +19,7 @@
     "engine": "claude",
     "default_model": "sonnet",
     "codex_model": "",
-    "timeout": 300,
+    "timeout": "off",
     "project_dir": "~",
     "heartbeat": 0,
     "agent_nofile": 4096,

@@ -42,8 +42,10 @@ try:
     first = raw[-1] if len(raw) > 1 else ""
 except Exception:
     sys.exit(0)
+# Stop 后的 Notification 可能晚到；保留最近一轮 prompt，等待提醒仍能展示上下文。
+# 下一轮 UserPromptSubmit 会写新的 .start 并优先于 .last，.last 每轮覆盖，不会累积。
 try:
-    os.remove(start_path)
+    os.replace(start_path, os.path.join(START_DIR, f"{sid}.last"))
 except Exception:
     pass
 

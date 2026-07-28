@@ -30,6 +30,9 @@ import time
 EVENTS_DIR = os.environ.get("COOLEST_EVENTS_DIR", "/tmp/coolest-events")
 WAIT_DIR = os.environ.get("COOLEST_WAITING_DIR", "/tmp/coolest-waiting")
 COOLDOWN = int(os.environ.get("COOLEST_WAITING_COOLDOWN", "60"))
+# task_start 把「本轮我发的 prompt 首句」按 session_id 存在这里。Stop 可能先于
+# Notification，task_done 会把 .start 留存为 .last，避免等待卡片丢失上下文。
+START_DIR = os.environ.get("COOLEST_TMUXMON_DIR", "/tmp/coolest-tmux_monitor")
 
 # 只管 tmux 里的 claude；coolest 自己的 headless `claude -p` 无 TMUX_PANE，
 # 否则 bot 调用 API 时的通知会绕回来推给自己。
@@ -41,9 +44,28 @@ try:
 except Exception:
     sys.exit(0)
 
+event = d.get("hook_event_name") or ""
 ntype = d.get("notification_type") or ""
 msg = (d.get("message") or "").strip().replace("\n", " ")[:120]
 sid = d.get("session_id") or ""
+
+# 本脚本只注册到 Claude Notification hook。Codex TUI 无法由 coolest 预置可信
+# hook，其「等你」状态由 coolest_bot.py 抓屏轮询，不会进入本文件。
+if not ntype and event == "Notification":
+    # 老 Claude / 未带 notification_type 的通知，保底当空闲等待。
+    ntype = "idle_prompt"
+
+# 「我发了什么」：优先读正在进行的 .start；Stop 已发生则回退到最近的 .last。
+# 文件格式 `ts \t pane \t first`（见 task_start.py），取末列当首句。
+first = ""
+if sid:
+    for suffix in ("start", "last"):
+        try:
+            with open(os.path.join(START_DIR, f"{sid}.{suffix}")) as f:
+                first = f.read().split("\t")[-1].strip()
+            break
+        except Exception:
+            continue
 
 # 去重：同一 pane 冷却期内只推一条。idle_prompt 是「等你输入满 N 秒」的周期性判定，
 # 不挡的话你离开一会儿就是一串重复推送（真震到没法用）。
@@ -83,6 +105,7 @@ evt = {
     "pane": pane,
     "ntype": ntype,
     "message": msg,
+    "first": first,
     "session": sid,
     "ts": now,
 }
