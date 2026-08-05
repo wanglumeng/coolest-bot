@@ -114,7 +114,7 @@ $EDITOR ~/coolest-bot/config.json
 | `startup_greeting` | 启动时发问候（天气+时段） | `city` | on |
 | `morning_summary` | 每日早报（天气/名言/MR/nightly/sync） | `at`(HH:MM)、`show_mr`、`show_nightly`、`show_sync`(默认关)、`sync_log` | off |
 | `tmux_monitor` | tmux 里 claude 任务跑完(>阈值)刷面板 | `threshold`、`events_dir`、`start_dir`、`mode` | off（需 hook） |
-| `waiting_notify` | claude 卡住等你（授权框/空闲）→ **真推送** | （冷却在 hook 侧env） | on（需 hook） |
+| `waiting_notify` | agent 卡住等你（授权/必选项）或结束一轮 → **真推送** | （冷却在 hook 侧env） | on（需 hook） |
 | `mr_monitor` | 巡检名下 open MR 风吹草动（推「变化」） | `interval`(秒) | off |
 | `mr_panel` | 名下 open MR 现状 → 常驻卡（显示「现状」） | `interval`(秒)、`pin` | off |
 | `tmux_send` | `/tmux` 向 tmux 窗口/pane 注入命令（=远程执行，敏感） | `capture_lines` | off |
@@ -141,8 +141,11 @@ coolest 每次启动会先清空与机主私聊会话里的全部 Pin，再由�
   watcher」把 waiting 事件当成完成事件塞进 tmux 面板亮假灯。
 - idle 阈值是 claude 自身设置 `messageIdleNotifThresholdMs`（`~/.claude.json`，默认
   60000ms）；想更早被叫醒就调小。
-- **AskUserQuestion（选择题）不单独发通知**，只能靠 `idle_prompt` 兜底 —— 这是 claude
-  侧的行为，不是这里漏了。
+- **AskUserQuestion（选择题）不单独发通知**。hook 会在 `idle_prompt` 时读取
+  `transcript_path`，仅当存在尚未返回 `tool_result` 的 AskUserQuestion 才标成粉色
+  「等你选择」；普通 idle 使用蓝色「状态待确认」，不会冒充必选项。
+- Codex 没有可预置的可信 hook，轮询只在终端出现明确的授权框或题目提交控件时标粉色；
+  识别不清的 idle 同样使用蓝色「状态待确认」。
 - hook 改动要**新开 session 才生效**，已开的 tmux 窗口得重启 claude。
 
 ---

@@ -44,10 +44,18 @@ class PollCodexWaitingTest(unittest.TestCase):
         self.panel_calls = []
         self.now = 0
         self.busy = False
+        self.turn = 0
         self.said = "最后一句"
 
     def _poll(self, t, busy, panel_enabled=True):
+        if busy and not self.busy:
+            self.turn += 1
         self.now, self.busy = t, busy
+
+        def completed_turn(_pane):
+            marker = self.turn - 1 if self.busy else self.turn
+            return "用户问题", f"completed-marker-{marker}"
+
         with mock.patch.object(
             self.bot, "_codex_panes", return_value=[("%9", "窗口 4（codex）")]
         ), mock.patch.object(
@@ -61,7 +69,7 @@ class PollCodexWaitingTest(unittest.TestCase):
         ), mock.patch.object(
             self.bot,
             "_codex_last_completed_turn",
-            return_value=("用户问题", "completed-marker"),
+            side_effect=completed_turn,
         ), mock.patch.object(
             self.bot.time, "time", return_value=self.now
         ), mock.patch.object(
@@ -125,7 +133,7 @@ class PollCodexWaitingTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self._poll(50, busy=False)  # 50 >= 45，恰好推一次
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(self.calls[0]["ntype"], "idle_prompt")
+        self.assertEqual(self.calls[0]["ntype"], "turn_complete")
         self.assertEqual(self.calls[0]["said"], "最后一句")
         self.assertEqual(self.calls[0]["first"], "用户问题")
         self._poll(60, busy=False)  # 持续 idle，不重复
@@ -142,6 +150,27 @@ class PollCodexWaitingTest(unittest.TestCase):
         self._poll(130, busy=False)  # 第二段 130-80=50 >= 45 → 再推
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(len(self.panel_calls), 2)
+
+    def test_background_terminal_wait_stays_busy_until_final_completion(self):
+        panel_calls, waiting_calls, _, _ = self._poll_sequence(
+            states=[
+                (True, ""),
+                (True, ""),
+                (True, ""),
+                (False, "最终回复"),
+                (False, "最终回复"),
+            ],
+            times=[0, 50, 130, 131, 180],
+            prompts=["用户问题", "用户问题", "用户问题"],
+            completed_turns=[
+                ("上一轮输入", "previous-marker"),
+                ("用户问题", "completed-marker"),
+            ],
+        )
+
+        self.assertEqual(len(panel_calls), 1)
+        self.assertEqual(len(waiting_calls), 1)
+        self.assertEqual(waiting_calls[0]["ntype"], "turn_complete")
 
     def test_disabled_module_never_fires(self):
         with mock.patch.object(self.bot.C, "module", return_value={"enabled": False}):
@@ -199,6 +228,135 @@ class PollCodexWaitingTest(unittest.TestCase):
         )
         self.assertIn("**本轮输入:** 触发本轮回复的用户消息", body)
         self.assertIn("**Agent 回复:** 它的最后一句回复", body)
+
+    def test_waiting_card_color_matches_waiting_reason(self):
+        base = {"win": "窗口 5（codex-daily）", "said": "最后一句"}
+        with mock.patch.object(self.bot, "send_card") as send_card:
+            self.bot.notify_waiting({**base, "ntype": "turn_complete"})
+            self.assertEqual(send_card.call_args[1]["template"], "green")
+
+            self.bot.notify_waiting({**base, "ntype": "idle_prompt"})
+            self.assertEqual(send_card.call_args[1]["template"], "blue")
+            self.assertIn("状态待确认", send_card.call_args[0][0])
+
+            self.bot.notify_waiting({**base, "ntype": "choice_prompt"})
+            self.assertEqual(send_card.call_args[1]["template"], "carmine")
+            self.assertIn("等你选择", send_card.call_args[0][0])
+
+            self.bot.notify_waiting({**base, "ntype": "permission_prompt"})
+            self.assertEqual(send_card.call_args[1]["template"], "carmine")
+
+    def test_idle_prompt_is_promoted_only_by_blocking_ui_evidence(self):
+        base = {
+            "source": "codex_poll",
+            "win": "窗口 5（codex-daily）",
+            "said": "最后一句",
+        }
+        with mock.patch.object(self.bot, "send_card") as send_card, mock.patch.object(
+            self.bot,
+            "_pane_blocking_ntype",
+            side_effect=["", "choice_prompt", "permission_prompt"],
+        ):
+            self.bot.notify_waiting({**base, "pane": "%9", "ntype": "idle_prompt"})
+            self.assertEqual(send_card.call_args[1]["template"], "blue")
+
+            self.bot.notify_waiting({**base, "pane": "%9", "ntype": "idle_prompt"})
+            self.assertEqual(send_card.call_args[1]["template"], "carmine")
+            self.assertIn("等你选择", send_card.call_args[0][0])
+
+            self.bot.notify_waiting({**base, "pane": "%9", "ntype": "idle_prompt"})
+            self.assertEqual(send_card.call_args[1]["template"], "carmine")
+            self.assertIn("等你授权", send_card.call_args[0][0])
+
+    def test_claude_idle_prompt_does_not_scan_codex_ui_text(self):
+        with mock.patch.object(self.bot, "send_card") as send_card, mock.patch.object(
+            self.bot, "_pane_blocking_ntype"
+        ) as pane_blocking_ntype:
+            self.bot.notify_waiting(
+                {
+                    "source": "claude_hook",
+                    "win": "窗口 2（claude）",
+                    "pane": "%3",
+                    "ntype": "idle_prompt",
+                    "said": "Would you like to run the following command?",
+                }
+            )
+
+        pane_blocking_ntype.assert_not_called()
+        self.assertEqual(send_card.call_args[1]["template"], "blue")
+
+    def test_pane_blocking_reason_requires_positive_ui_markers(self):
+        cases = [
+            ("Waiting for background terminal\nReady · Fast on · Main\n", ""),
+            (
+                "Answer required fields before submitting.\n"
+                "enter to submit all\n"
+                "to navigate questions\n",
+                "choice_prompt",
+            ),
+            (
+                "Would you like to run the following command?\n"
+                "Yes, just this once\n"
+                "No, continue without running it\n",
+                "permission_prompt",
+            ),
+            (
+                "Approve app tool call?\n" "Run the tool and continue.\n",
+                "permission_prompt",
+            ),
+            (
+                "Do you trust the contents of this directory?\n",
+                "permission_prompt",
+            ),
+            (
+                "Enable full access?\n",
+                "permission_prompt",
+            ),
+        ]
+        for pane_text, expected in cases:
+            with self.subTest(expected=expected), mock.patch.object(
+                self.bot.subprocess,
+                "run",
+                return_value=mock.Mock(stdout=pane_text),
+            ) as run:
+                self.assertEqual(self.bot._pane_blocking_ntype("%9"), expected)
+                run.assert_called_once_with(
+                    ["tmux", "capture-pane", "-p", "-e", "-J", "-t", "%9"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+
+    def test_send_card_retries_before_plain_text_fallback(self):
+        failed = mock.Mock(returncode=5, stderr="temporary token response")
+        succeeded = mock.Mock(returncode=0, stderr="")
+        with mock.patch.object(
+            self.bot.subprocess, "run", side_effect=[failed, succeeded]
+        ) as run, mock.patch.object(self.bot.time, "sleep") as sleep, mock.patch.object(
+            self.bot, "send_feishu"
+        ) as send_feishu:
+            self.bot.send_card("等你回复", "窗口 2", uid="ou_test", template="green")
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(0.5)
+        send_feishu.assert_not_called()
+
+    def test_send_card_plain_text_fallback_strips_font_tags(self):
+        failed = mock.Mock(returncode=5, stderr="temporary token response")
+        with mock.patch.object(
+            self.bot.subprocess, "run", return_value=failed
+        ) as run, mock.patch.object(self.bot.time, "sleep"), mock.patch.object(
+            self.bot, "send_feishu"
+        ) as send_feishu:
+            self.bot.send_card(
+                "等你回复",
+                '**窗口:** **<font color="blue">窗口 2</font>**',
+                uid="ou_test",
+                template="green",
+            )
+        self.assertEqual(run.call_count, 2)
+        fallback_text = send_feishu.call_args[0][0]
+        self.assertNotIn("<font", fallback_text)
+        self.assertIn("窗口 2", fallback_text)
 
     def test_codex_last_prompt_ignores_unsubmitted_composer_hint(self):
         capture = mock.Mock(
@@ -305,6 +463,7 @@ class PollCodexWaitingTest(unittest.TestCase):
         self.assertEqual(panel_calls[0]["first"], "第二轮输入")
         self.assertEqual(len(waiting_calls), 1)
         self.assertEqual(waiting_calls[0]["first"], "第二轮输入")
+        self.assertEqual(waiting_calls[0]["ntype"], "turn_complete")
 
     def test_idle_edge_recovers_queued_prompt_missed_between_polls(self):
         panel_calls, waiting_calls, _, _ = self._poll_sequence(
@@ -325,6 +484,7 @@ class PollCodexWaitingTest(unittest.TestCase):
         self.assertEqual(panel_calls[0]["first"], "第二轮输入")
         self.assertEqual(len(waiting_calls), 1)
         self.assertEqual(waiting_calls[0]["first"], "第二轮输入")
+        self.assertEqual(waiting_calls[0]["ntype"], "turn_complete")
 
     def test_noncompletion_idle_keeps_current_prompt(self):
         panel_calls, waiting_calls, _, _ = self._poll_sequence(
@@ -345,6 +505,7 @@ class PollCodexWaitingTest(unittest.TestCase):
         self.assertEqual(panel_calls[0]["first"], "当前轮输入")
         self.assertEqual(len(waiting_calls), 1)
         self.assertEqual(waiting_calls[0]["first"], "当前轮输入")
+        self.assertEqual(waiting_calls[0]["ntype"], "idle_prompt")
 
     def test_codex_command_does_not_depend_on_custom_statusline(self):
         panes = mock.Mock(stdout="%9\t4\tcodex\tcodex\n")
@@ -406,6 +567,17 @@ class PollCodexWaitingTest(unittest.TestCase):
         )
         with mock.patch.object(self.bot.subprocess, "run", return_value=capture):
             self.assertEqual(self.bot._pane_state("%9"), (True, "正在处理"))
+
+    def test_background_terminal_wait_is_busy(self):
+        capture = mock.Mock(
+            stdout=(
+                "• Waiting for background terminal "
+                "(1m 34s • esc to interrupt)\n\n"
+                "gpt-5.6-sol high · Waiting · Fast on · Main [default]\n"
+            )
+        )
+        with mock.patch.object(self.bot.subprocess, "run", return_value=capture):
+            self.assertEqual(self.bot._pane_state("%9"), (True, ""))
 
     def test_unknown_codex_status_is_not_guessed_busy(self):
         capture = mock.Mock(stdout="Sign in required · Fast off · Main [default]\n")

@@ -36,6 +36,7 @@
       "city": "北京",
       "at": "10:00",
       "show_mr": true,
+      "show_tasks": false,
       "show_nightly": false,
       "show_sync": false,
       "sync_log": "~/docs/logs/sync_knowledge_index.log",

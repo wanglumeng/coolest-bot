@@ -252,6 +252,7 @@ def send_card(
         },
         "elements": elements,
     }
+    fallback_body = re.sub(r"</?font(?:\s+[^>]*)?>", "", body_md, flags=re.IGNORECASE)
     try:
         content = json.dumps(card, ensure_ascii=False)
         key = hashlib.md5(
@@ -270,15 +271,24 @@ def send_card(
             f"--content={content}",
             f"--idempotency-key={key}",
         ]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-        if r.returncode != 0:
-            log.error("send_card rc=%d %s → 降级纯文本", r.returncode, r.stderr[:200])
-            send_feishu(f"**{title}**\n\n{body_md}", uid=uid)
-        else:
-            log.info("card ok (%s → %s)", title, uid)
+        last_error = ""
+        for attempt in range(2):
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                if r.returncode == 0:
+                    log.info("card ok (%s → %s)", title, uid)
+                    return
+                last_error = f"rc={r.returncode} {(r.stderr or '')[:200]}"
+            except Exception as e:
+                last_error = f"exc: {e}"
+            if attempt == 0:
+                log.warning("send_card %s，0.5s 后重试", last_error)
+                time.sleep(0.5)
+        log.error("send_card %s → 降级纯文本", last_error)
+        send_feishu(f"**{title}**\n\n{fallback_body}", uid=uid)
     except Exception as e:
-        log.error("send_card exc: %s → 降级纯文本", e)
-        send_feishu(f"**{title}**\n\n{body_md}", uid=uid)
+        log.error("send_card build exc: %s → 降级纯文本", e)
+        send_feishu(f"**{title}**\n\n{fallback_body}", uid=uid)
 
 
 def send_ack(sender: str):
@@ -1746,11 +1756,77 @@ def format_task_event(e: dict) -> str:
 
 
 # ─── 「在等你回复」事件（Notification hook）────────────────────
-# 和任务完成相反：完成只刷面板（不打扰），等你回复是卡死不动 → 必须真推送。
-_NTYPE_LABEL = {
-    "permission_prompt": "等你授权",
-    "idle_prompt": "等你回复",
+_WAITING_PRESENTATION = {
+    "permission_prompt": ("等你授权", "carmine"),
+    "choice_prompt": ("等你选择", "carmine"),
+    "turn_complete": ("等你回复", "green"),
+    "idle_prompt": ("状态待确认", "blue"),
 }
+
+_CODEX_APPROVAL_QUESTIONS = (
+    "would you like to run the following command?",
+    "would you like to make the following edits?",
+    "would you like to grant these permissions?",
+    "approve app tool call?",
+)
+_CODEX_APPROVAL_OPTIONS = (
+    "yes, just this once",
+    "yes, and don't ask again",
+    "yes, grant these permissions",
+    "no, continue without running it",
+    "no, but continue without it",
+    "cancel this request",
+    "run the tool and continue.",
+)
+_CODEX_APPROVAL_TITLES = (
+    "do you trust the contents of this directory?",
+    "enable full access?",
+)
+_CODEX_CHOICE_SUBMIT_MARKERS = (
+    "to submit answer",
+    "to submit all",
+)
+_CODEX_CHOICE_FORM_MARKERS = (
+    "answer required fields before submitting",
+    "to navigate questions",
+    "none of the above",
+    "optionally, add details in notes",
+)
+
+
+def _pane_blocking_ntype(pane: str) -> str:
+    """Return a blocking reason only when the pane shows a known interactive UI."""
+    if not pane:
+        return ""
+    try:
+        r = subprocess.run(
+            [
+                "tmux",
+                "capture-pane",
+                "-p",
+                "-e",
+                "-J",
+                "-t",
+                pane,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return ""
+    text = strip_ansi(r.stdout).lower()
+    if any(q in text for q in _CODEX_APPROVAL_QUESTIONS) and any(
+        option in text for option in _CODEX_APPROVAL_OPTIONS
+    ):
+        return "permission_prompt"
+    if any(title in text for title in _CODEX_APPROVAL_TITLES):
+        return "permission_prompt"
+    if any(marker in text for marker in _CODEX_CHOICE_SUBMIT_MARKERS) and any(
+        marker in text for marker in _CODEX_CHOICE_FORM_MARKERS
+    ):
+        return "choice_prompt"
+    return ""
 
 
 def format_waiting_event(e: dict) -> str:
@@ -1771,8 +1847,11 @@ def format_waiting_event(e: dict) -> str:
 
 
 def notify_waiting(e: dict):
-    """真推送一条 —— 这条就是要把你从别的事里拉回来，故走 orange（需你决策）。"""
-    label = _NTYPE_LABEL.get(e.get("ntype") or "", "在等你")
+    """Use carmine only for positively identified blocking interactions."""
+    ntype = e.get("ntype") or ""
+    if e.get("source") == "codex_poll" and ntype == "idle_prompt":
+        ntype = _pane_blocking_ntype(e.get("pane") or "") or ntype
+    label, template = _WAITING_PRESENTATION.get(ntype, ("状态待确认", "blue"))
     # 「它说的最后一句」在 coolest 侧现抓（而非 hook 里抓）：hook 挂在 claude 收尾路径上要
     # 保持轻量离线，capture-pane 放这里跑不阻塞 agent；且「在等你」时 pane 卡住不动，内容稳定。
     if not e.get("said"):
@@ -1783,9 +1862,9 @@ def notify_waiting(e: dict):
         except Exception:
             pass
     send_card(
-        f"⏳ {e.get('win', '?')} {label}", format_waiting_event(e), template="orange"
+        f"⏳ {e.get('win', '?')} {label}", format_waiting_event(e), template=template
     )
-    log.info("waiting %s: %s", e.get("win"), e.get("ntype"))
+    log.info("waiting %s: %s", e.get("win"), ntype)
 
 
 # ─── tmux 任务面板（一张卡原地刷新，替代逐条推送）─────────────
@@ -2106,13 +2185,20 @@ _SPIN_RE = re.compile(r"^[✻✽✢·*+✶✻]\s+\w+…")
 # `gpt-5.6-sol high · <repo> · master · Working · Fast off · Main`。用 Fast 开关
 # 识别状态栏，不绑定第一个模型名字段必须以 gpt- 开头。用户排队输入时底栏
 # 会被 `tab to queue message` 替换，但上方仍有 `• Working (21s • …)`，故两种形态
-# 都认。忙态只认 2026-07-21 真实 pane 实测到的 Working；登录页、菜单、
-# approval 等其他状态均不猜成 busy。
-_CODEX_BUSY_LINE_RE = re.compile(r"^•\s+Working\s*\(")
-_CODEX_STATUS_RE = re.compile(
-    r"·\s*Fast (?:on|off)\b|^•\s+Working\s*\(|^Ready\s*·", re.MULTILINE
+# 都认。忙态只认实测到的 Working 和 Waiting for background terminal；
+# 登录页、菜单、approval 等其他状态均不猜成 busy。
+_CODEX_BUSY_LINE_RE = re.compile(
+    r"^•\s+(?:Working\s*\(|Waiting for background terminal\b)"
 )
-_CODEX_BUSY_RE = re.compile(r"(?:^|[•·]\s*)Working(?:\s*[·(]|$)", re.MULTILINE)
+_CODEX_STATUS_RE = re.compile(
+    r"·\s*Fast (?:on|off)\b|^•\s+(?:Working\s*\(|Waiting for background terminal\b)"
+    r"|^Ready\s*·",
+    re.MULTILINE,
+)
+_CODEX_BUSY_RE = re.compile(
+    r"(?:^|[•·]\s*)(?:Working(?:\s*[·(]|$)|Waiting for background terminal\b)",
+    re.MULTILINE,
+)
 _CODEX_TURN_DONE_RE = re.compile(r"^─+\s+Worked for\b")
 
 
@@ -2383,6 +2469,7 @@ def poll_codex_waiting():
             "done_reported": False,
             "first": "",
             "completed_marker": "",
+            "waiting_ntype": "idle_prompt",
         }
         if busy:
             current_prompt = _codex_last_prompt(pane)
@@ -2400,6 +2487,7 @@ def poll_codex_waiting():
                     "done_reported": False,
                     "first": current_prompt,
                     "completed_marker": completed_marker,
+                    "waiting_ntype": "idle_prompt",
                 }
             elif current_prompt and not st["first"]:
                 st["first"] = current_prompt
@@ -2412,13 +2500,15 @@ def poll_codex_waiting():
         else:
             if st["idle_since"] is None:
                 completed_prompt, completed_marker = _codex_last_completed_turn(pane)
-                if (
+                completed = bool(
                     completed_prompt
                     and completed_marker
                     and completed_marker != st.get("completed_marker")
-                ):
+                )
+                if completed:
                     st["first"] = completed_prompt
                 st["completed_marker"] = completed_marker
+                st["waiting_ntype"] = "turn_complete" if completed else "idle_prompt"
                 st["idle_since"] = now
             if panel_enabled and not st["done_reported"]:
                 busy_since = st["busy_since"]
@@ -2445,9 +2535,10 @@ def poll_codex_waiting():
                 notify_waiting(
                     {
                         "kind": "waiting",
+                        "source": "codex_poll",
                         "win": label,
                         "pane": pane,
-                        "ntype": "idle_prompt",
+                        "ntype": st["waiting_ntype"],
                         "said": said,
                         "first": st["first"],
                         "message": "",
@@ -2548,6 +2639,10 @@ def cmd_panel() -> str:
 
 
 # ─── /tmux：向 tmux 窗口/pane 发命令（默认关，modules.tmux_send.enabled）────
+_TMUX_INPUT_SETTLE_SEC = 0.3
+_TMUX_OUTPUT_WAIT_SEC = 1.5
+
+
 def _tmux(*args, timeout=8):
     """跑一条 tmux 命令，返回 (rc, stdout, stderr)。"""
     try:
@@ -2557,6 +2652,8 @@ def _tmux(*args, timeout=8):
         return r.returncode, r.stdout, r.stderr
     except FileNotFoundError:
         return 127, "", "未找到 tmux"
+    except subprocess.TimeoutExpired as e:
+        return 124, "", str(e)
     except Exception as e:
         return 1, "", str(e)
 
@@ -2644,18 +2741,86 @@ def _tmux_list() -> str:
     )
 
 
+def _tmux_command_state(target: str, command: str) -> str:
+    """Return pending/submitted for a Codex composer, otherwise unknown."""
+    rc, out, _ = _tmux("capture-pane", "-p", "-e", "-J", "-t", target)
+    if rc != 0:
+        return "unknown"
+    lines = out.rstrip("\n").splitlines()
+    composer = next(
+        (
+            i
+            for i in range(len(lines) - 1, -1, -1)
+            if strip_ansi(lines[i]).lstrip().startswith("›")
+        ),
+        None,
+    )
+    if composer is None:
+        return "unknown"
+    composer_line = lines[composer]
+    plain_line = strip_ansi(composer_line)
+    pending = " ".join(plain_line.lstrip()[1:].split())
+    expected = " ".join(command.split())
+    # Codex renders an empty composer's hint as dim text. It may equal the command
+    # just submitted, so text equality alone would mistake the hint for pending input.
+    dimmed_hint = "\x1b[2m" in composer_line[composer_line.find("›") + 1 :]
+    return "pending" if pending == expected and not dimmed_hint else "submitted"
+
+
 def _tmux_send(target: str, command: str) -> str:
     resolved, panes = _tmux_resolve(target)
     if not resolved:
         return _tmux_bad_target(target, panes)
     target = resolved
     rc, _, err = _tmux("send-keys", "-t", target, "-l", command)
-    if rc != 0:
+    if rc not in (0, 124):
         return f"⚠️ 发送失败（目标 `{target}`）：{err.strip()}"
-    _tmux("send-keys", "-t", target, "Enter")  # 回车提交
-    time.sleep(1.5)  # 等输出
+    time.sleep(_TMUX_INPUT_SETTLE_SEC)
+    command_state = _tmux_command_state(target, command)
+    if rc == 124:
+        if command_state != "pending":
+            return f"⚠️ 发送结果未知（目标 `{target}`）：tmux 响应超时，" "且未能确认文字是否已送达；未自动重发，以免重复执行。"
+        log.warning(
+            "tmux text send timed out but command is pending (target=%s, chars=%d)",
+            target,
+            len(command),
+        )
+    rc, _, err = _tmux("send-keys", "-t", target, "Enter")
+    if rc not in (0, 124):
+        return f"⚠️ 文字已写入，但回车提交失败（目标 `{target}`）：{err.strip()}"
+    enter_timed_out = rc == 124
+    if enter_timed_out:
+        log.warning("tmux Enter timed out; verifying pane (target=%s)", target)
+    time.sleep(_TMUX_OUTPUT_WAIT_SEC)
+    submitted_state = _tmux_command_state(target, command)
+    if submitted_state == "pending":
+        log.warning(
+            "tmux command still pending; retry Enter (target=%s, chars=%d)",
+            target,
+            len(command),
+        )
+        rc, _, err = _tmux("send-keys", "-t", target, "Enter")
+        if rc not in (0, 124):
+            return f"⚠️ 文字仍在输入框，重试回车失败（目标 `{target}`）：{err.strip()}"
+        if rc == 124:
+            log.warning(
+                "tmux retry Enter timed out; verifying pane (target=%s)", target
+            )
+        time.sleep(_TMUX_OUTPUT_WAIT_SEC)
+        enter_timed_out = rc == 124
+        submitted_state = _tmux_command_state(target, command)
     n = int(C.module("tmux_send").get("capture_lines", 25))
     cap = _tmux_capture(target, n, header=False)
+    if submitted_state == "pending":
+        return f"⚠️ 已写入 `{target}`，但内容仍停留在输入框，请重试：`{command}`" f"\n\n回显：\n{cap}"
+    if enter_timed_out and not (
+        command_state == "pending" and submitted_state == "submitted"
+    ):
+        return (
+            f"⚠️ 发送结果未知（目标 `{target}`）：回车响应超时，且未获得命令已提交的正向证据；"
+            "未自动重发，以免重复执行。"
+            f"\n\n回显：\n{cap}"
+        )
     return f"📤 已发送到 `{target}`：`{command}`\n\n回显：\n{cap}"
 
 

@@ -309,6 +309,7 @@ tw = os.path.join(src_dir, "hooks", "task_waiting.py")
 _env = f"COOLEST_TMUXMON_DIR={start_dir} COOLEST_EVENTS_DIR={events_dir} COOLEST_TMUXMON_THRESHOLD={threshold}"
 cmd_start = f"{_env} python3 {ts}"
 cmd_done  = f"{_env} python3 {td}"
+cmd_done_waiting = f"{_env} COOLEST_WAITING_NOTIFY=1 python3 {td}"
 os.makedirs(os.path.dirname(settings_path), exist_ok=True)
 data = {}
 if os.path.exists(settings_path):
@@ -330,7 +331,10 @@ def remove(e, needle):
         if g["hooks"]: kept.append(g)
     hooks[e] = kept
 if action == "enable":
-    add("UserPromptSubmit", cmd_start); add("Stop", cmd_done); print("registered")
+    add("UserPromptSubmit", cmd_start)
+    remove("Stop", td)
+    add("Stop", cmd_done)
+    print("registered")
 else:
     # 共享 task_start 的所有权按实际已安装 hook 判断，不能看持久化 config：两个 disable
     # 连续执行或 uninstall 时，config 还没改，按 config 会导致双方互相保留、最终残留。
@@ -341,6 +345,8 @@ else:
     if not waiting_installed:
         remove("UserPromptSubmit", ts)
     remove("Stop", td)
+    if waiting_installed:
+        add("Stop", cmd_done_waiting)
     print("removed")
 with open(settings_path, "w") as f:
     json.dump(data, f, ensure_ascii=False, indent=2)
@@ -378,11 +384,15 @@ ts = os.path.join(src_dir, "hooks", "task_start.py")
 td = os.path.join(src_dir, "hooks", "task_done.py")
 _env = (f"COOLEST_TMUXMON_DIR={start_dir} COOLEST_EVENTS_DIR={events_dir} "
         f"COOLEST_WAITING_DIR=/tmp/coolest-waiting COOLEST_WAITING_COOLDOWN={cooldown}")
+_done_env = (f"COOLEST_TMUXMON_DIR={start_dir} COOLEST_EVENTS_DIR={events_dir} "
+             f"COOLEST_TMUXMON_THRESHOLD={threshold}")
 # [ -f ] 守卫：代码还没部署到位（未合入/未 pull）时静默跳过，避免「新 hook + 旧 watcher」
 # 把 waiting 事件当成完成事件塞进 tmux 面板亮假灯。
 cmd = f"[ -f {tw} ] && {_env} python3 {tw} || true"
 # 必须与 tmux_monitor_hook 的 cmd_start 逐字相同，好让下面 add() 去重、两处共用同一条 hook。
-cmd_start = f"COOLEST_TMUXMON_DIR={start_dir} COOLEST_EVENTS_DIR={events_dir} COOLEST_TMUXMON_THRESHOLD={threshold} python3 {ts}"
+cmd_start = f"{_done_env} python3 {ts}"
+cmd_done_tmux = f"{_done_env} python3 {td}"
+cmd_done_waiting = f"{_done_env} COOLEST_WAITING_NOTIFY=1 python3 {td}"
 os.makedirs(os.path.dirname(settings_path), exist_ok=True)
 data = {}
 if os.path.exists(settings_path):
@@ -403,6 +413,14 @@ def remove(e, needle):
         g["hooks"] = [h for h in g.get("hooks", []) if needle not in h.get("command", "")]
         if g["hooks"]: kept.append(g)
     hooks[e] = kept
+def remove_exact(e, command):
+    kept = []
+    for g in entries(e):
+        g["hooks"] = [
+            h for h in g.get("hooks", []) if h.get("command") != command
+        ]
+        if g["hooks"]: kept.append(g)
+    hooks[e] = kept
 ent = hooks.setdefault("Notification", [])
 # 按 notification_type 分 matcher 注册：claude 只在对应类型时才跑 hook。
 # permission_prompt=弹授权框（立即）；idle_prompt=等你输入满 messageIdleNotifThresholdMs。
@@ -413,14 +431,15 @@ if action == "enable":
     for m in MATCHERS:
         ent.append({"matcher": m, "hooks": [{"type": "command", "command": cmd}]})
     add("UserPromptSubmit", cmd_start)  # 幂等：tmux_monitor 已注册同串则跳过
+    remove_exact("Stop", cmd_done_waiting)
+    if not has("Stop", cmd_done_tmux):
+        add("Stop", cmd_done_waiting)
     print("registered")
 else:
     # Stop/task_done 才代表 tmux monitor 的实际所有权；按 config 会让连续 disable/uninstall
     # 在两个开关仍为 true 时互相保留共享 hook。
-    tmux_installed = any(
-        td in h.get("command", "") for g in entries("Stop")
-        for h in g.get("hooks", [])
-    )
+    tmux_installed = has("Stop", cmd_done_tmux)
+    remove_exact("Stop", cmd_done_waiting)
     if not tmux_installed:
         remove("UserPromptSubmit", ts)
     print("removed")

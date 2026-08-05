@@ -7,6 +7,7 @@ morning_summary.py — 结构化早报，直接调 API（不过 Claude），经 
 内容（按 config.modules.morning_summary 开关）：
   - 天气 + 一言名言
   - 我的 open MR 状态（show_mr）
+  - 飞书未完成任务（show_tasks）
   - nightly-build 最新（show_nightly）
   - sync_knowledge_index 最近一行（sync_log 路径存在时）
   - 日线文档同步（飞书→本地镜像 / 设计→Notion）结果（show_docs_sync + docs_sync_status）
@@ -17,6 +18,7 @@ morning_summary.py — 结构化早报，直接调 API（不过 Claude），经 
 """
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -161,6 +163,71 @@ def _mr_block() -> str:
     return "\n".join(out)
 
 
+def _task_block() -> str:
+    env = os.environ.copy()
+    env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
+    env["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
+    try:
+        result = subprocess.run(
+            [
+                "lark-cli",
+                "task",
+                "+get-my-tasks",
+                "--complete=false",
+                "--page-all",
+                "--as",
+                "user",
+                "--format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+        )
+        payload = json.loads(result.stdout)
+        if result.returncode != 0 or not payload.get("ok"):
+            raise ValueError("task query failed")
+        data = payload.get("data") or {}
+        tasks = data.get("tasks") or data.get("items") or []
+        if not isinstance(tasks, list):
+            raise ValueError("invalid task response")
+    except Exception:
+        return "⚠️ 获取失败（不影响其他早报内容）"
+    if not tasks:
+        return "✅ 无未完成任务"
+    mr_status = {}
+    mr_record_count = 0
+    for task in tasks:
+        summary = task.get("summary") or ""
+        match = re.search(r"/merge_requests/(\d+)", summary)
+        if not match or not ("已进入当天smoke" in summary or "当天冒烟已通过" in summary):
+            continue
+        mr_record_count += 1
+        iid = int(match.group(1))
+        mr_status[iid] = mr_status.get(iid, False) or "当天冒烟已通过" in summary
+    other_count = len(tasks) - mr_record_count
+    duplicate_count = mr_record_count - len(mr_status)
+    out = [f"共 {len(tasks)} 项未完成，按 MR 去重后涉及 {len(mr_status)} 个："]
+    line_number = 1
+    passed = [f"!{iid}" for iid, is_passed in sorted(mr_status.items()) if is_passed]
+    waiting = [
+        f"!{iid}" for iid, is_passed in sorted(mr_status.items()) if not is_passed
+    ]
+    if passed:
+        out.append(f"  {line_number}）冒烟已通过：{'、'.join(passed)}")
+        line_number += 1
+    if waiting:
+        out.append(f"  {line_number}）仍待冒烟结果：{'、'.join(waiting)}")
+        line_number += 1
+    if duplicate_count:
+        out.append(f"  {line_number}）已合并 {duplicate_count} 条重复或历史提醒。")
+        line_number += 1
+    if other_count:
+        out.append(f"  {line_number}）另有 {other_count} 项非 MR 任务，请在飞书任务中查看。")
+    return "\n".join(out)
+
+
 def _nightly_block() -> str:
     tsv = C.expand(C.nightly().get("status_tsv", ""))
     if not tsv or not Path(tsv).exists():
@@ -209,6 +276,8 @@ def build_message() -> str:
     # 各段缺数据源则静默跳过，不显示「未配置/无记录」噪音（默认关，按需开）
     if m.get("show_mr", True) and C.gitlab().get("author_id", 0):
         blocks.append(f"**📋 我的 MR 状态**\n{_mr_block()}\n")
+    if m.get("show_tasks", False):
+        blocks.append(f"**📌 飞书未完成任务**\n{_task_block()}\n")
     if m.get("show_nightly", False):
         blocks.append(f"**🔨 nightly-build**\n{_nightly_block()}\n")
     sync_log = C.expand(m.get("sync_log", ""))

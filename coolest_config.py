@@ -96,6 +96,7 @@ DEFAULTS = {
             "city": "北京",
             "at": "10:00",  # 每日发送时刻 HH:MM（进程内定时，不用 crontab）
             "show_mr": True,
+            "show_tasks": False,  # 飞书未完成任务（需 lark-cli user OAuth task:task:read）
             # nightly-build / sync_knowledge_index 是可选外部集成（非本工具功能），
             # 默认关：没有这些数据源的用户不会看到「无记录」噪音。
             "show_nightly": False,
