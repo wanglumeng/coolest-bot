@@ -28,8 +28,17 @@ import urllib.request
 from pathlib import Path
 
 import coolest_config as C
+import mr_monitor
 
 _CITY_CODE_CACHE = {}  # 城市名 -> 编号，解析一次后复用
+_MR_QUERY_BUDGET_SECONDS = 8.0
+
+
+def _remaining_timeout(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("MR query budget exhausted")
+    return remaining
 
 
 def _city_code(city: str) -> str:
@@ -138,16 +147,11 @@ def _mr_block() -> str:
     tok = C.gitlab_token()
     if not tok:
         return "⚠️ GITLAB_TOKEN 未配置"
-    host = g.get("host", "").rstrip("/")
-    base = host if host.endswith("/api/v4") else host + "/api/v4"
+    deadline = time.monotonic() + _MR_QUERY_BUDGET_SECONDS
     try:
-        url = (
-            f"{base}/merge_requests?author_id={author}"
-            "&state=opened&scope=all&per_page=10"
-        )
-        req = urllib.request.Request(url, headers={"PRIVATE-TOKEN": tok})
-        with urllib.request.urlopen(req, timeout=8) as r:
-            mrs = json.loads(r.read().decode())
+        mrs = mr_monitor.get_open_mrs(author, timeout=_remaining_timeout(deadline))
+    except TimeoutError:
+        return "⚠️ 获取超时"
     except Exception as e:
         return f"⚠️ 获取失败: {e}"
     if not isinstance(mrs, list):
@@ -156,8 +160,55 @@ def _mr_block() -> str:
         return "✅ 无 open MR"
     out = [f"共 {len(mrs)} 条 open MR："]
     for mr in mrs[:5]:
+        iid = mr["iid"]
+        pid = mr.get("project_id") or g.get("project_id", 4)
         draft = "[Draft] " if mr.get("draft") or mr.get("work_in_progress") else ""
-        out.append(f"  !{mr['iid']} {draft}{mr.get('title','')[:40]}")
+        try:
+            detail = mr_monitor.mr_detail(
+                pid, iid, timeout=_remaining_timeout(deadline)
+            )
+            pipeline = detail.get("head_pipeline") or {}
+            merge_status = detail.get("detailed_merge_status")
+            approval = {
+                "approvals_left": None,
+                "approved_by": [],
+                "query_ok": False,
+            }
+            if merge_status in ("checking", "unchecked"):
+                try:
+                    approval = mr_monitor.mr_approval_status(
+                        pid, iid, timeout=_remaining_timeout(deadline)
+                    )
+                except TimeoutError:
+                    pass
+            threads = {
+                "total": 0,
+                "by_others": 0,
+                "who": [],
+                "query_ok": False,
+            }
+            try:
+                threads = mr_monitor.unresolved_threads(
+                    pid, iid, timeout=_remaining_timeout(deadline)
+                )
+            except TimeoutError:
+                pass
+            snapshot = {
+                "draft": bool(detail.get("draft") or detail.get("work_in_progress")),
+                "labels": detail.get("labels") or [],
+                "threads": threads,
+                "pipeline_status": pipeline.get("status"),
+                "has_conflicts": bool(detail.get("has_conflicts")),
+                "merge_status": merge_status,
+                "approvals_left": approval["approvals_left"],
+                "approvals_query_ok": approval["query_ok"],
+            }
+            light, reason, _ = mr_monitor.readiness_signal(snapshot)
+        except TimeoutError:
+            light, reason = "🟡", "状态获取超时"
+        except Exception:
+            light, reason = "🟡", "状态获取失败"
+        out.append(f"  {light} !{iid} {draft}{mr.get('title','')[:40]} · {reason}")
     if len(mrs) > 5:
         out.append(f"  …（还有 {len(mrs)-5} 条）")
     return "\n".join(out)

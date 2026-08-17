@@ -3004,14 +3004,16 @@ def _short_purpose(p: str, cap: int = 72) -> str:
 
 
 def _mr_row(s: dict) -> tuple:
-    """渲染一条 MR → (正文, 是否需你处理, 排序权重)。
+    """渲染一条 MR → (正文, 是否未 ready, 排序权重)。
 
     两行式，回答两个问题：第一行「这 MR 干啥的」（红黄绿点 + 完整正文），
     第二行「现状」（MR 号 + 分类 + 状态）。MR 号不放第一位 —— 它最不说明问题。
 
-    「需你处理」= 冲突 / pipeline 失败 / 别人提的未收口评论 —— 这三样不动它就永远卡着。
-    「等别人」= 只差 approve。分开是为了让你一眼看出哪些是自己的锅。
+    灯只表示 readiness：红=冲突/pipeline 失败等硬阻塞，黄=有未解决评论或尚在等待，
+    绿=GitLab 已判定可合且无未解决评论。
     """
+    import mr_monitor
+
     # commit 数只在 >1 时显示：本仓流程 MR 都该 squash 成 1 条，11 行里 10 行都写
     # `1c` 就成了当初 `✅ success` 那种噪音。没标记 = 1 条 = 正常，同一套阅读约定；
     # 多 commit（没 squash）才是要你留意的那个，也正是「关注 commit 数」的本意。
@@ -3037,7 +3039,11 @@ def _mr_row(s: dict) -> tuple:
         # 没有 ❌/🔄 标记 = 一切正常，这是这张卡的阅读约定。
         bits.append(f"{_PIPE_ICON.get(ps, '•')} {ps}")
     th = s.get("threads") or {}
-    if th.get("by_others"):
+    query_unknown = False
+    if th.get("query_ok") is False:
+        bits.append("评论状态未知")
+        query_unknown = True
+    elif th.get("by_others"):
         who = "/".join(th.get("who") or []) or "?"
         urgent.append(f"💬 {th['by_others']} 条待回({who})")
     elif th.get("total"):
@@ -3045,9 +3051,12 @@ def _mr_row(s: dict) -> tuple:
 
     left = s.get("approvals_left")
     bot = s.get("marge_bot")
-    if left:
+    if s.get("approvals_query_ok") is False:
+        bits.append("审批状态未知")
+        query_unknown = True
+    elif left:
         bits.append(f"差 {left} approve")
-    else:
+    elif not query_unknown:
         bits.append("approve 齐")
     if bot and not urgent:
         bits.append("🤖 marge-bot 在跑")
@@ -3058,31 +3067,26 @@ def _mr_row(s: dict) -> tuple:
     if days >= 3:
         bits.append(f"停滞 {days}d")
 
-    # 只按一件事分档：这条 MR 现在卡在谁身上。
-    #   🔴 卡你    —— AI 打回 / 冲突 / CI 挂 / 别人问你没回，你不动它就永远不动
-    #   🚀 在合入  —— 挂了 marge-bot 且没被 AI 打回：队列会自己 rebase→合，
-    #                 rebase 不用你手动点，所以这档你完全不用管
-    #   🟢 等你合  —— approve 齐了却没挂 bot：没人会替你合，等你去挂/去点
-    #   🟡 等别人  —— 差 approve，你干不了啥
-    # 🚀 排在 🟡 前但在 🟢 后：它不用你动手，只是「在路上」，扫一眼进度就行。
-    if urgent:
-        dot, rank = "🔴", 0
-    elif s.get("marge_bot"):
-        dot, rank = "🚀", 2
-    elif not left:
-        dot, rank = "🟢", 1
-    else:
-        dot, rank = "🟡", 3
+    dot, readiness, rank = mr_monitor.readiness_signal(s)
     tags, purpose = _split_title(s.get("title", ""))
     # 类别由改动路径判（见 mr_monitor.classify_mr）；标题里的 module 前缀不可靠，
     # 只留 feature/bugfix 这类动作词。
     kind = (tags.split("/") or [""])[0]
     line1 = f"{dot} **{_short_purpose(purpose)}**"
-    meta = [f"[!{s['iid']}]({s['url']})"] + ([kind] if kind else []) + urgent + bits
+    # 红/黄的原因已在 urgent/bits 里展开，只给绿灯显式补 ready，
+    # 避免出现「待 rebase · 待 rebase」或「pipeline 失败 · CI 挂」的重复。
+    readiness_text = ["**ready**"] if readiness == "ready" else []
+    meta = (
+        [f"[!{s['iid']}]({s['url']})"]
+        + ([kind] if kind else [])
+        + readiness_text
+        + urgent
+        + bits
+    )
     return (
         f"{line1}\n　　{' · '.join(meta)}",
-        bool(urgent),
-        (rank, -(behind or 0)),  # 组内：🔴 → 🟢 → 🟡，同档按落后最多的先看
+        rank != 2,
+        (rank, -(behind or 0)),  # 组内：🔴 → 🟡 → 🟢，同档按落后最多的先看
         rank,
     )
 
@@ -3122,10 +3126,12 @@ def render_mr_panel(snaps: list) -> str:
     def _n(rank):
         return sum(1 for r in all_rows.values() if r[3] == rank)
 
-    # 汇总只报要你动手的两档（🔴 卡住 / 🟢 等你合）+ 在跑的 🚀；
-    # 🟡 等别人的不占位置，用总数减就知道。
     top = [f"**{len(snaps)}** 条 open"]
-    for rank, tag in ((0, "🔴 **%d** 需你处理"), (1, "🟢 **%d** 等你合"), (2, "🚀 %d 在合入")):
+    for rank, tag in (
+        (0, "🔴 **%d** 阻塞"),
+        (1, "🟡 **%d** 待 ready"),
+        (2, "🟢 **%d** ready"),
+    ):
         if _n(rank):
             top.append(tag % _n(rank))
     out = [" · ".join(top)]
@@ -3136,7 +3142,7 @@ def render_mr_panel(snaps: list) -> str:
             continue
         rows = sorted((all_rows[id(s)] for s in group), key=lambda r: r[2])
         marks = [f"{len(rows)} 条"]
-        for rank, icon in ((0, "🔴"), (1, "🟢"), (2, "🚀")):
+        for rank, icon in ((0, "🔴"), (1, "🟡"), (2, "🟢")):
             n_ = sum(1 for r in rows if r[3] == rank)
             if n_:
                 marks.append(f"{icon} {n_}")

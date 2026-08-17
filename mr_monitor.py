@@ -26,6 +26,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -33,6 +34,58 @@ import coolest_config as C
 
 STATE_FILE = str(C.VAR_DIR / "mr_monitor_state.json")
 CONFLICT_STATES = {"conflict", "broken_status"}
+
+
+def readiness_signal(snapshot: dict) -> tuple:
+    """Return the MR readiness traffic light, reason, and sort rank.
+
+    Red is reserved for hard failures (conflicts, failed pipeline, or an
+    otherwise broken merge state). Yellow means the MR is not ready yet,
+    including unresolved review comments. Green means GitLab has finished
+    computing mergeability and reports the MR as mergeable, with no readiness
+    blocker visible.
+    """
+    merge_status = snapshot.get("merge_status") or snapshot.get(
+        "detailed_merge_status", ""
+    )
+    pipeline_status = snapshot.get("pipeline_status")
+    if snapshot.get("has_conflicts") or merge_status == "conflict":
+        return "🔴", "有冲突", 0
+    if pipeline_status == "failed":
+        return "🔴", "pipeline 失败", 0
+    if merge_status == "broken_status":
+        return "🔴", "不可合", 0
+
+    threads = snapshot.get("threads") or {}
+    if threads.get("query_ok") is False:
+        return "🟡", "评论状态未知", 1
+    if threads.get("total"):
+        return "🟡", f"{threads['total']} 条未解决评论", 1
+    labels = snapshot.get("labels") or []
+    if "ai-review-reject" in labels or merge_status == "requested_changes":
+        return "🟡", "review 待修改", 1
+    if snapshot.get("draft") or merge_status == "draft_status":
+        return "🟡", "Draft", 1
+    if merge_status in ("checking", "unchecked"):
+        approvals_left = snapshot.get("approvals_left")
+        if snapshot.get("approvals_query_ok") is not True or approvals_left is None:
+            return "🟡", "审批状态未知", 1
+        if approvals_left != 0:
+            return "🟡", "待 approve", 1
+        return "🟡", "状态确认中", 1
+    if snapshot.get("approvals_left") or merge_status == "not_approved":
+        return "🟡", "待 approve", 1
+    if merge_status == "need_rebase":
+        return "🟡", "待 rebase", 1
+    if merge_status == "blocked_status":
+        return "🟡", "待前置 MR", 1
+    if merge_status == "discussions_not_resolved":
+        return "🟡", "有未解决评论", 1
+    if pipeline_status and pipeline_status not in ("success", "skipped"):
+        return "🟡", f"pipeline {pipeline_status}", 1
+    if merge_status != "mergeable":
+        return "🟡", "状态确认中", 1
+    return "🟢", "ready", 2
 
 
 def _gl():
@@ -50,7 +103,7 @@ def _web_mr(iid) -> str:
     return f"{host}/{_gl().get('project_path', '')}/-/merge_requests/{iid}"
 
 
-def api(path, params=None):
+def api(path, params=None, timeout=20):
     tok = C.gitlab_token()
     if not tok:
         raise RuntimeError("GITLAB_TOKEN 未配置")
@@ -58,11 +111,11 @@ def api(path, params=None):
     if params:
         url += "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"PRIVATE-TOKEN": tok})
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 
-def get_open_mrs(author_id):
+def get_open_mrs(author_id, timeout=20):
     return api(
         "merge_requests",
         {
@@ -71,11 +124,31 @@ def get_open_mrs(author_id):
             "scope": "all",
             "per_page": 50,
         },
+        timeout=timeout,
     )
 
 
-def mr_detail(pid, iid):
-    return api(f"projects/{pid}/merge_requests/{iid}")
+def mr_detail(pid, iid, timeout=20):
+    return api(f"projects/{pid}/merge_requests/{iid}", timeout=timeout)
+
+
+def mr_approval_status(pid, iid, timeout=20) -> dict:
+    out = {"approvals_left": None, "approved_by": [], "query_ok": False}
+    try:
+        approval = api(
+            f"projects/{pid}/merge_requests/{iid}/approvals", timeout=timeout
+        )
+    except Exception:
+        return out
+    if not isinstance(approval, dict) or "approvals_left" not in approval:
+        return out
+    out["approvals_left"] = approval["approvals_left"]
+    out["approved_by"] = [
+        (item.get("user") or {}).get("name", "?")
+        for item in approval.get("approved_by", [])
+    ]
+    out["query_ok"] = True
+    return out
 
 
 def mr_approvals(pid, iid):
@@ -122,23 +195,42 @@ def commit_count(pid, iid) -> int:
         return 0
 
 
-def unresolved_threads(pid, iid) -> dict:
+def unresolved_threads(pid, iid, timeout=20) -> dict:
     """未收口（未 resolved）的讨论串。
 
     别用 MR detail 的 user_notes_count —— 那是评论总数（含已解决、含自己发的），
     回答不了「还剩几条要我处理」。只有 discussions 接口带 resolvable/resolved。
 
-    返回 {"total": N, "by_others": M, "who": [...]}：by_others = 别人挑起且未收口的，
-    才是真正欠你处理的部分（你自己发的未收口串不该催你）。
+    返回 {"total": N, "by_others": M, "who": [...], "query_ok": bool}：
+    by_others = 别人挑起且未收口的，才是真正欠你处理的部分
+    （你自己发的未收口串不该催你）。query_ok=False 时不得误判为 ready。
     """
     me = int(_gl().get("author_id", 0) or 0)
-    out = {"total": 0, "by_others": 0, "who": []}
+    out = {"total": 0, "by_others": 0, "who": [], "query_ok": False}
+    deadline = time.monotonic() + timeout
+    discussions = []
     try:
-        ds = api(f"projects/{pid}/merge_requests/{iid}/discussions", {"per_page": 100})
+        page = 1
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return out
+            batch = api(
+                f"projects/{pid}/merge_requests/{iid}/discussions",
+                {"page": page, "per_page": 100},
+                timeout=remaining,
+            )
+            if not isinstance(batch, list):
+                return out
+            discussions.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
     except Exception:
         return out
+    out["query_ok"] = True
     who = []
-    for d in ds:
+    for d in discussions:
         pending = [
             n
             for n in (d.get("notes") or [])
@@ -221,11 +313,7 @@ def panel_snapshot(pid, iid) -> dict:
         {"include_diverged_commits_count": "true"},
     )
     hp = d.get("head_pipeline") or {}
-    appr = {}
-    try:
-        appr = api(f"projects/{pid}/merge_requests/{iid}/approvals") or {}
-    except Exception:
-        pass
+    approval = mr_approval_status(pid, iid)
     return {
         "iid": iid,
         "title": d.get("title", ""),
@@ -246,10 +334,9 @@ def panel_snapshot(pid, iid) -> dict:
         "pipeline_status": hp.get("status"),
         "has_conflicts": bool(d.get("has_conflicts")),
         "merge_status": d.get("detailed_merge_status"),
-        "approvals_left": appr.get("approvals_left"),
-        "approved_by": [
-            (u.get("user") or {}).get("name", "?") for u in appr.get("approved_by", [])
-        ],
+        "approvals_left": approval["approvals_left"],
+        "approvals_query_ok": approval["query_ok"],
+        "approved_by": approval["approved_by"],
         "behind": d.get("diverged_commits_count"),
         "updated_at": d.get("updated_at"),
         "target": d.get("target_branch"),
